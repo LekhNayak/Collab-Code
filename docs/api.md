@@ -2,7 +2,7 @@
 
 [Back to the README](../README.md)
 
-Except for `/auth/register`, `/auth/login`, `/auth/guest` and `/healthz`, every request needs `Authorization: Bearer <jwt>`. Requests are rate limited, to 200 per minute per user overall and lower on expensive routes.
+Except for `/auth/register`, `/auth/login`, `/auth/guest`, `/healthz` and `/internal/metrics` (which has its own token, see [Deployment](deployment.md#measuring)), every request needs `Authorization: Bearer <jwt>`. Requests are rate limited, to 200 per minute per user overall and lower on expensive routes.
 
 - [Auth](#auth)
 - [Files and Git](#files-and-git)
@@ -65,7 +65,7 @@ Except for `/auth/register`, `/auth/login`, `/auth/guest` and `/healthz`, every 
 | `POST /exam/create` | Admin | Creates an exam and its room code. |
 | `GET /exam` | Admin | Exams you own. |
 | `DELETE /exam/:id` | Admin | Deletes an exam. |
-| `GET /exam/:id/sessions`, `GET /exam/:id/logs` | Admin | Student sessions, and the event log. |
+| `GET /exam/:id/sessions`, `GET /exam/:id/logs` | Admin | Student sessions, and the event log. Log entries carry the first 200 characters of a code snapshot and compact run details (status, exit code, time, the start of the output). |
 | `POST /exam/:id/block`, `unblock`, `remove-student` | Admin | Moderates a student. Unblocking resets their count. |
 | `GET /exam/resolve/:roomCode` | Anyone signed in | Exam details from a code. |
 | `POST /exam/:id/join` | Student | Creates a session and logs the join. |
@@ -94,7 +94,7 @@ Except for `/auth/register`, `/auth/login`, `/auth/guest` and `/healthz`, every 
 | Endpoint | Description |
 |---|---|
 | `GET`, `PUT /sessions/:id` | Open tabs, active tab and settings of an IDE session. |
-| `POST /sessions`, `GET /sessions`, `DELETE /sessions/:id` | Creates, lists or deletes sessions. |
+| `POST /sessions`, `GET /sessions`, `DELETE /sessions/:id` | Creates, lists or deletes sessions. `GET /sessions` takes `?owner=` and `?roomId=` filters. |
 | `GET /sessions/extensions` | Available extensions. |
 | `POST /sessions/extensions/custom`, `DELETE /sessions/extensions/custom/:id` | Adds or deletes a custom extension. |
 | `POST /sessions/:id/extensions`, `DELETE /sessions/:id/extensions/:extensionId` | Installs or removes one in a session. |
