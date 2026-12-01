@@ -85,8 +85,9 @@ router.post('/', async (req: Request, res: Response) => {
 // List all sessions
 router.get('/', async (req: Request, res: Response) => {
     try {
-        const owner = req.query.owner as string | undefined;
-        const sessions = await sessionService.listSessions(owner);
+        const owner = typeof req.query.owner === 'string' ? req.query.owner : undefined;
+        const roomId = typeof req.query.roomId === 'string' ? req.query.roomId : undefined;
+        const sessions = await sessionService.listSessions(owner, roomId);
         res.json(sessions);
     } catch (error: any) {
         res.status(500).json({ error: error.message });

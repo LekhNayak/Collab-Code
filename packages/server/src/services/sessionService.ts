@@ -66,10 +66,14 @@ export class SessionService {
         return row ? (row.data as unknown as Session) : null;
     }
 
-    // ---- List all ----
-    async listSessions(owner?: string): Promise<Session[]> {
+    // ---- List all (optionally only one owner's, or one room's) ----
+    async listSessions(owner?: string, roomId?: string): Promise<Session[]> {
         const rows = await prisma.ideSession.findMany({
-            where: owner ? { owner } : undefined,
+            where: {
+                ...(owner ? { owner } : {}),
+                // The room lives inside the JSON (older sessions don't use the room id as their id)
+                ...(roomId ? { data: { path: ['roomId'], equals: roomId } } : {}),
+            },
             orderBy: { updatedAt: 'desc' },
         });
         return rows.map(r => r.data as unknown as Session);
