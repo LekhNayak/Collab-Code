@@ -3,7 +3,7 @@ import prisma from '../db';
 import { requireAuth, requireRole } from '../middleware/auth';
 import { executeDirectly } from '../services/executionService';
 import { examEventLimiter, executionLimiter } from '../middleware/rateLimiter';
-import { clientGone } from './execution';
+import { clientGone, companionsFor } from './execution';
 import { closeSockets, examKey, setReadOnly } from '../socket/registry';
 import { examChanged, notifyUser } from '../events/notify';
 import crypto from 'crypto';
@@ -298,7 +298,8 @@ router.post('/:id/execute', executionLimiter, async (req: Request, res: Response
     try {
         const { code, language, stdin, args } = req.body;
 
-        const result = await executeDirectly({ code, language, stdin, args, signal: clientGone(res) });
+        const files = await companionsFor(req);
+        const result = await executeDirectly({ code, language, stdin, args, files, signal: clientGone(res) });
 
         await prisma.examLog.create({
             data: {
