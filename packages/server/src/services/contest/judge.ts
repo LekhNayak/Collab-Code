@@ -1,10 +1,14 @@
 // Judges contest submissions: runs every test case of the problem one by one and scores the result.
 //
 // The Submission table is the queue, so nothing is lost when the server restarts (Render free plan):
-//  - a submission is claimed by moving it QUEUED -> RUNNING; its startedAt is the claim token
-//  - after every test the row is updated, which also serves as a heartbeat (updatedAt)
-//  - on boot and periodically, RUNNING rows that stopped moving go back to QUEUED and start over
-//    (createdAt is kept, so rankings don't change)
+//  - a submission is claimed by moving it QUEUED -> RUNNING in one statement (FOR UPDATE SKIP LOCKED,
+//    so several judges never take the same row); its startedAt is the claim token
+//  - while a submission is being judged its row gets a heartbeat (updatedAt) every 30 seconds
+//  - RUNNING rows that stopped moving go back to QUEUED and start over (createdAt is kept, so rankings
+//    don't change): on boot, once more after a deploy overlap, and whenever the judge goes idle
+//
+// When there is nothing to judge the judge makes no database queries at all, so Neon's compute can
+// suspend (free plan: 100 compute-hours a month). It wakes on a submission, a rejudge or a finish.
 
 import type { Prisma, Problem, Submission, TestCase, Verdict } from '@prisma/client';
 import prisma from '../../db';
@@ -20,6 +24,11 @@ const STOP_AFTER_TLE = process.env.JUDGE_STOP_AFTER_TLE
     ? process.env.JUDGE_STOP_AFTER_TLE !== 'false'
     : judgeBackend === 'wandbox';
 const STALE_AFTER_MS = 2 * 60_000;
+const HEARTBEAT_MS = Number(process.env.JUDGE_HEARTBEAT_MS) || 30_000;
+// While anything is being judged, look at the queue this often in case a wake-up was missed
+const SAFETY_PUMP_MS = 10_000;
+// An idle pump also requeues stale rows, at most this often
+const RECOVERY_EVERY_MS = 60_000;
 // Progress (which doubles as the heartbeat) is written at most this often: SQL tests take milliseconds
 // each, and a write per test would make the database the slowest part of judging
 const PROGRESS_SAVE_MS = 1_000;
@@ -77,7 +86,7 @@ const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 async function runTest(request: Parameters<typeof runForJudge>[0]): Promise<JudgeRun> {
     let run = await runForJudge(request);
     for (const delay of RETRY_DELAYS_MS) {
-        if (run.kind !== 'ie' || !run.retryable) break;
+        if (run.kind !== 'ie' || !run.retryable || request.signal?.aborted) break;
         await sleep(delay);
         run = await runForJudge(request);
     }
@@ -90,7 +99,7 @@ interface TestOutcome {
     failure?: string;       // IE: the execution backend failed
 }
 
-async function judgeCodeTest(submission: Submission, problem: Problem, test: TestCase): Promise<TestOutcome> {
+async function judgeCodeTest(submission: Submission, problem: Problem, test: TestCase, signal: AbortSignal): Promise<TestOutcome> {
     const run = await runTest({
         code: submission.code,
         language: submission.language,
@@ -98,6 +107,7 @@ async function judgeCodeTest(submission: Submission, problem: Problem, test: Tes
         timeLimitMs: problem.timeLimitMs,
         memoryLimitMb: problem.memoryLimitMb,
         priority: PRIORITY_JUDGE,
+        signal,
     });
     const verdict = verdictForRun(run, test.expectedOutput);
     return {
@@ -134,52 +144,106 @@ let accepting = true;
 let judging = 0;
 let pumping = false;
 let pumpAgain = false;
+let lastRecovery = 0;
+let safetyTimer: NodeJS.Timeout | null = null;
+// Submissions this process is judging: claim token, and a signal that stops the work when the claim is lost
+const inFlight = new Map<string, { claimedAt: Date; lost: AbortController }>();
+
+// Takes the oldest queued submission in one statement. Timestamps are written as UTC wall time, the way
+// Prisma stores DateTime in `timestamp(3)` columns, so the token compares equal in later Prisma queries
+// whatever the session's time zone.
+export async function claimNextSubmission(): Promise<{ id: string; claimedAt: Date } | null> {
+    const claimedAt = new Date();
+    const at = claimedAt.toISOString();
+    const rows = await prisma.$queryRaw<{ id: string }[]>`
+        UPDATE "Submission"
+        SET "status" = 'RUNNING',
+            "startedAt" = (${at}::timestamptz AT TIME ZONE 'UTC'),
+            "updatedAt" = (${at}::timestamptz AT TIME ZONE 'UTC'),
+            "results" = '[]'::jsonb, "passed" = 0, "verdict" = NULL, "compileOutput" = NULL
+        WHERE "id" = (
+            SELECT "id" FROM "Submission"
+            WHERE "status" = 'QUEUED'
+            ORDER BY "createdAt" ASC
+            LIMIT 1
+            FOR UPDATE SKIP LOCKED
+        )
+        RETURNING "id"`;
+    return rows.length ? { id: rows[0].id, claimedAt } : null;
+}
+
+function armSafetyPump() {
+    if (safetyTimer || !accepting) return;
+    safetyTimer = setTimeout(() => {
+        safetyTimer = null;
+        pumpJudge();
+    }, SAFETY_PUMP_MS);
+    safetyTimer.unref();
+}
 
 // Claims queued submissions until all judge slots are busy
 export function pumpJudge() {
     if (!accepting) return;
     if (pumping) {
-        // The running pump may have read the queue before this submission arrived: look again after it,
-        // instead of leaving the submission to the 10-second safety net
+        // The running pump may have read the queue before this submission arrived: look again after it
         pumpAgain = true;
         return;
     }
     pumping = true;
     void (async () => {
+        let failed = false;
         try {
             do {
                 pumpAgain = false;
                 while (accepting && judging < CONCURRENCY) {
-                    const next = await prisma.submission.findFirst({
-                        where: { status: 'QUEUED' },
-                        orderBy: { createdAt: 'asc' },
-                        select: { id: true },
-                    });
-                    if (!next) break;
-                    const claimedAt = new Date();
-                    const claim = await prisma.submission.updateMany({
-                        where: { id: next.id, status: 'QUEUED' },
-                        data: { status: 'RUNNING', startedAt: claimedAt, results: [], passed: 0, verdict: null, compileOutput: null },
-                    });
-                    if (claim.count !== 1) continue; // someone else got it
+                    const claim = await claimNextSubmission();
+                    if (!claim) break;
                     judging++;
-                    judgeSubmission(next.id, claimedAt)
-                        .catch(err => console.error(`[Judge] Submission ${next.id} failed:`, err))
+                    judgeSubmission(claim.id, claim.claimedAt)
+                        .catch(err => console.error(`[Judge] Submission ${claim.id} failed:`, err))
                         .finally(() => {
                             judging--;
                             pumpJudge();
                         });
                 }
+                // Idle: the only moment the judge looks for rows a crashed judge left RUNNING, so an idle
+                // server doesn't query the database on a timer
+                if (accepting && judging === 0 && Date.now() - lastRecovery >= RECOVERY_EVERY_MS) {
+                    if ((await recoverStaleSubmissions()) > 0) pumpAgain = true;
+                }
             } while (pumpAgain && accepting);
         } catch (err) {
+            failed = true;
             console.error('[Judge] Could not read the queue:', err);
         } finally {
             pumping = false;
         }
+        // Look again later only while there is work in flight, or to retry after a database error
+        if (judging > 0 || failed) armSafetyPump();
     })();
 }
 
 async function judgeSubmission(id: string, claimedAt: Date) {
+    const lost = new AbortController();
+    inFlight.set(id, { claimedAt, lost });
+    const heartbeat = setInterval(() => {
+        prisma.submission
+            .updateMany({ where: { id, status: 'RUNNING', startedAt: claimedAt }, data: { updatedAt: new Date() } })
+            .then(({ count }) => {
+                if (count === 0) lost.abort(); // rejudged, recovered or requeued elsewhere: stop
+            })
+            .catch(() => { /* a missed heartbeat is fine; two minutes of them is not */ });
+    }, HEARTBEAT_MS);
+    heartbeat.unref();
+    try {
+        await judgeClaimed(id, claimedAt, lost.signal);
+    } finally {
+        clearInterval(heartbeat);
+        inFlight.delete(id);
+    }
+}
+
+async function judgeClaimed(id: string, claimedAt: Date, signal: AbortSignal) {
     const submission = await prisma.submission.findUnique({
         where: { id },
         include: { problem: { include: { tests: { orderBy: { order: 'asc' } } } } },
@@ -190,6 +254,7 @@ async function judgeSubmission(id: string, claimedAt: Date) {
 
     // Only write while we still own the claim (a rejudge or stale recovery may have taken it back)
     const save = async (data: Prisma.SubmissionUpdateManyMutationInput) => {
+        if (signal.aborted) return false;
         const result = await prisma.submission.updateMany({ where: { id, status: 'RUNNING', startedAt: claimedAt }, data });
         return result.count === 1;
     };
@@ -202,13 +267,14 @@ async function judgeSubmission(id: string, claimedAt: Date) {
     let lastSave = Date.now();
 
     for (const test of tests) {
+        if (signal.aborted) return; // the claim is gone: whoever holds it now writes the result
         if (skipRest) {
             results.push({ verdict: skipRest, timeMs: null, timeExact: false, sample: test.isSample });
             continue;
         }
         const outcome = problem.kind === 'SQL'
             ? await judgeSqlTest(submission, problem, test)
-            : await judgeCodeTest(submission, problem, test);
+            : await judgeCodeTest(submission, problem, test, signal);
         const { verdict } = outcome.result;
         if (verdict === 'AC') passed++;
         results.push(outcome.result);
@@ -246,6 +312,7 @@ async function judgeSubmission(id: string, claimedAt: Date) {
 // Puts RUNNING submissions whose heartbeat stopped back in the queue. On boot, everything RUNNING
 // belongs to a previous process (any instance still working on one loses its claim and stops).
 export async function recoverStaleSubmissions(olderThan = new Date(Date.now() - STALE_AFTER_MS)) {
+    lastRecovery = Date.now();
     const { count } = await prisma.submission.updateMany({
         where: { status: 'RUNNING', updatedAt: { lt: olderThan } },
         data: { status: 'QUEUED', startedAt: null, results: [], passed: 0 },
@@ -255,22 +322,43 @@ export async function recoverStaleSubmissions(olderThan = new Date(Date.now() - 
 }
 
 export function startJudge() {
+    accepting = true;
     const bootTime = new Date();
     recoverStaleSubmissions(bootTime)
         .catch(err => console.error('[Judge] Recovery failed:', err))
         .finally(pumpJudge);
-    setInterval(() => {
-        recoverStaleSubmissions().catch(err => console.error('[Judge] Recovery failed:', err));
-    }, 60_000).unref();
-    // Safety net in case an enqueue notification was missed
-    setInterval(pumpJudge, 10_000).unref();
+    // During a deploy the previous instance may still be judging (and heart-beating) when this one boots.
+    // Once its heartbeats have had time to go stale, recover what it left behind, and pick up anything it
+    // queued after this instance's boot. This is the only timer the judge sets while idle, and it runs once.
+    setTimeout(() => {
+        recoverStaleSubmissions()
+            .catch(err => console.error('[Judge] Recovery failed:', err))
+            .finally(pumpJudge);
+    }, STALE_AFTER_MS + 30_000).unref();
     console.log(`[Judge] Ready (${judgeBackend}, ${CONCURRENCY} at a time${STOP_AFTER_TLE ? ', stop after TLE' : ''})`);
 }
 
-// On shutdown: stop claiming work. Anything in progress is picked up again after the restart.
-export function stopJudge() {
+// On shutdown: stop claiming work and put this process's submissions back in the queue right away,
+// so the next instance doesn't wait for them to go stale.
+export async function stopJudge() {
     accepting = false;
+    if (safetyTimer) clearTimeout(safetyTimer);
+    safetyTimer = null;
+    const mine = [...inFlight.entries()];
+    for (const [, { lost }] of mine) lost.abort();
+    await Promise.all(mine.map(([id, { claimedAt }]) =>
+        prisma.submission
+            .updateMany({
+                where: { id, status: 'RUNNING', startedAt: claimedAt },
+                data: { status: 'QUEUED', startedAt: null, results: [], passed: 0 },
+            })
+            .catch(err => console.error(`[Judge] Could not requeue ${id}:`, err))
+    ));
+    if (mine.length) console.log(`[Judge] Requeued ${mine.length} submission(s) for the next instance`);
 }
+
+// For tests: how many submissions this process is judging
+export const judgeActivity = () => ({ judging, inFlight: inFlight.size, pumping, safetyArmed: safetyTimer !== null });
 
 // Position in the queue (1 = next), or null when not queued
 export async function queuePosition(submission: { status: string; createdAt: Date }): Promise<number | null> {
