@@ -100,6 +100,8 @@ model IdeSession {
   data      Json
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  @@index([updatedAt])
 }
 
 model CustomExtension {
@@ -121,6 +123,9 @@ model Room {
   exam          Exam?    @relation(fields: [examId], references: [id], onDelete: Cascade)
   createdByRole UserRole
   createdAt     DateTime @default(now())
+
+  @@index([name]) // every exam WebSocket connect and /exam/resolve look rooms up by code
+  @@index([examId])
 }
 
 model Exam {
@@ -134,6 +139,8 @@ model Exam {
   sessions  ExamSession[]
   logs      ExamLog[]
   createdAt DateTime      @default(now())
+
+  @@index([ownerId])
 }
 
 model ExamSession {
@@ -149,6 +156,9 @@ model ExamSession {
   isBlocked      Boolean   @default(false)
   blockedAt      DateTime?
   blockedReason  String?
+
+  // Lookups are "this student's oldest session in this exam" (no unique key: duplicates exist)
+  @@index([examId, userId, startTime])
 }
 
 model ExamLog {
@@ -161,6 +171,8 @@ model ExamLog {
   codeSnapshot String? // State of the code at the time of the event
   details      String? // JSON object with details (as string)
   createdAt    DateTime @default(now())
+
+  @@index([examId, createdAt])
 }
 
 enum LogType {
@@ -326,7 +338,10 @@ model Submission {
 
   @@index([contestId, createdAt])
   @@index([contestId, userId, problemId])
-  @@index([status, updatedAt])
+  @@index([status, updatedAt]) // stale RUNNING recovery
+  @@index([status, createdAt]) // judge claim and queue position: oldest QUEUED first
+  @@index([problemId])         // rejudge a problem, rescale its points
+  @@index([contestId, status]) // monitor's queued count
 }
 
 model ContestEvent {
