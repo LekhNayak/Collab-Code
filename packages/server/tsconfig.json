@@ -9,6 +9,7 @@
         "skipLibCheck": true,
         "forceConsistentCasingInFileNames": true
     },
+    "include": ["src"],
     "ts-node": {
         "transpileOnly": true,
         "files": true
