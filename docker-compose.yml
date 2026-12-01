@@ -1,4 +1,19 @@
 services:
+  # Local database for development and tests. Point packages/server/.env at it (see .env.example) instead of
+  # the production Neon database: otherwise the deployed judge claims submissions made on your machine,
+  # and local experiments spend Neon's monthly compute.
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: colab
+      POSTGRES_PASSWORD: colab
+      POSTGRES_DB: colab
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./postgres_data:/var/lib/postgresql/data
+
   redis:
     image: redis:7-alpine
     restart: always
