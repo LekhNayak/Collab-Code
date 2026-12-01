@@ -44,7 +44,7 @@ Any registered user can organize a contest from the **Contests** card on the Hub
 
 - Output is compared line by line, ignoring trailing spaces and trailing blank lines.
 - The queue is the `Submission` table, so a restart never loses one. Anything interrupted is judged again.
-- **Wandbox (default):** free, but it accepts only about 10 runs per minute per IP for the whole server. Time limits are approximate, since compile and network time are included. Good for trying contests out. Keep tests few.
+- **Wandbox (default):** free, but it accepts only about 10 runs per minute per IP for the whole server. Python, C and C++ are judged [in batches](code-execution.md#contest-judging-in-batches), many tests per request with exact CPU-time limits, so most problems need only one or two requests. Other languages use one request per test, with approximate time limits.
 - **Piston (recommended for real contests):** set `PISTON_URL`. The sandbox enforces time and memory limits. On the Piston host, raise `PISTON_OUTPUT_MAX_SIZE` (the default allows only 1 KB of output) and set `PISTON_RUN_TIMEOUT` to the longest time limit you want, then set `PISTON_MAX_RUN_MS` on this server to match.
 - Every server connected to the same database judges from the same queue. Run the same version everywhere, and give local development its own database. Otherwise a deployed server running older code can misjudge local submissions.
 

@@ -30,6 +30,7 @@ Except for `/auth/register`, `/auth/login`, `/auth/guest`, `/healthz` and `/inte
 | `GET /git/tree/:workspaceId` | File tree. |
 | `POST /git/open/:workspaceId/*` | Loads a file into the live document. The content arrives over the WebSocket. |
 | `POST /git/flush/:workspaceId` | Saves pending editor changes now (Ctrl+S). |
+| `GET /git/search/:workspaceId?q=…` | Searches the workspace's files. `regex=1` for a regular expression, `case=1` to match case. Returns files with the line, column and a preview of each match. At most 500 results; skips `.git`, `node_modules`, binary files and files over 2 MB. 400 for an invalid regular expression. |
 | `GET /git/file/:workspaceId/*` | Reads a file, with live editor content if it's open. |
 | `PUT /git/file/:workspaceId/*` | Overwrites a file. Open editors update. |
 | `POST /git/file/:workspaceId/*` | Creates a file or folder. |
@@ -69,7 +70,7 @@ Except for `/auth/register`, `/auth/login`, `/auth/guest`, `/healthz` and `/inte
 | `POST /exam/:id/block`, `unblock`, `remove-student` | Admin | Moderates a student. Unblocking resets their count. |
 | `GET /exam/resolve/:roomCode` | Anyone signed in | Exam details from a code. |
 | `POST /exam/:id/join` | Student | Creates a session and logs the join. |
-| `POST /exam/:id/execute` | Student | Runs code and logs it. |
+| `POST /exam/:id/execute` | Student | Runs code and logs it. Takes `workspaceId` and `path` like `/execute/run/direct`. |
 | `POST /exam/:id/tab-switch` | Student | Logs a tab switch. The third blocks automatically. |
 | `POST /exam/:id/fullscreen-exit`, `alert` | Student | Logs a fullscreen exit or a paste alert. |
 | `POST /exam/:id/submit` | Student | Submits the exam. |
@@ -103,7 +104,8 @@ Except for `/auth/register`, `/auth/login`, `/auth/guest`, `/healthz` and `/inte
 
 | Endpoint | Description |
 |---|---|
-| `POST /execute/run/direct` | Runs code and returns the result. |
+| `POST /execute/run/direct` | Runs code and returns the result. With `workspaceId` and `path`, Python and JavaScript runs include [the files next to it](code-execution.md#programs-with-several-files). |
+| `GET /execute/companions?workspaceId&path&language` | The files a run of that file would include, for runs in the browser. |
 | `POST /execute/run`, `GET /execute/result/:jobId` | Runs code as a job, then fetches its result. |
 
 ## WebSocket

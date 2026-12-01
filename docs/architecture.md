@@ -81,6 +81,7 @@ packages/
 │       │   ├── IDELayout.tsx       IDE shell (/room/:roomId and /e/:roomId)
 │       │   ├── Editor.tsx          One Monaco instance, one model per tab
 │       │   ├── Terminal.tsx        Terminal and code execution
+│       │   ├── SearchPanel.tsx     Search across the workspace's files
 │       │   ├── FileExplorer.tsx    File tree
 │       │   ├── GitPanel.tsx        Source control
 │       │   ├── RoomGate.tsx        "Waiting to be let in" screen
@@ -92,6 +93,7 @@ packages/
 │       │   ├── contest/            Leaderboard, verdicts, markdown, SQL tables
 │       │   └── ui/                 Buttons, fields, dialogs and other primitives
 │       ├── contexts/               Theme, toasts, confirm dialogs
+│       ├── run/                    Python (Pyodide) and JavaScript runs in a Web Worker
 │       └── hooks/useProctoring.ts  Fullscreen, tab-switch and clipboard rules
 ├── server/                         Express API + WebSocket server
 │   ├── src/
@@ -110,7 +112,9 @@ packages/
 │   │   └── services/
 │   │       ├── GitService.ts       Files on disk and isomorphic-git
 │   │       ├── WorkspaceStore.ts   Durable copy of files in Postgres
-│   │       ├── executionService.ts Piston and Wandbox
+│   │       ├── executionService.ts Piston and Wandbox, rate gate, batch judging
+│   │       ├── execution/          Batch harness (Python, C, C++), files for multi-file runs
+│   │       ├── search.ts           Workspace search
 │   │       ├── sessionService.ts   IDE sessions
 │   │       ├── extensionRegistry.ts
 │   │       └── contest/            Judge, verdicts, leaderboard, SQL runner, test upload

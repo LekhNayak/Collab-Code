@@ -26,14 +26,14 @@ What it covers:
 
 | File | What it checks |
 |---|---|
-| `judge.test.ts` | Claiming the oldest submission atomically and never twice, scoring, stopping when a claim is lost, requeueing on shutdown and after a crash, and **no database queries while idle** |
-| `execution.test.ts` | The Wandbox rate gate (judging's guaranteed share, cancellation, the waiting limit), input limits, and a Piston reached through an ngrok-style tunnel |
+| `judge.test.ts` | Claiming the oldest submission atomically and never twice, scoring, stopping when a claim is lost, requeueing on shutdown and after a crash, **no database queries while idle**, and judging in batches (one call for many tests, a compile error failing the whole batch) |
+| `execution.test.ts` | The Wandbox rate gate (judging's guaranteed share, cancellation, the waiting limit), input limits, a Piston reached through an ngrok-style tunnel and the extra files sent to it, and the batch harness: reading its output, turning each test into a verdict (TLE by CPU time, OLE, MLE, crashes), batch sizes |
 | `http.test.ts` | `/healthz` without database access, metrics access, auth messages, body limits, exact tab-switch counting under concurrent requests (exams and contests), exam log previews, session filtering |
 | `ws.test.ts` | Who may open which WebSocket, and blocks, removals and the end of a contest reaching editors that are already open |
 | `collab.test.ts` | The document server and autosave: edits not echoed to their author, read-only edits dropped, saving to disk and Postgres, the disk winning over stale content, a slow database not blocking the workspace or reverting newer edits, deletes not undone by a save in flight, and the last edits saved on shutdown |
 | `events.test.ts` | Who may subscribe to which events topic, and real actions (a block, a contest ending, an exam join) reaching the right subscribers |
 | `rooms.test.ts` | The room access cache: repeated checks answered from memory, and every role change seen immediately |
-| `workspace.test.ts` | Restoring a wiped workspace in size-limited batches, streamed downloads, refusing zip bombs |
+| `workspace.test.ts` | Restoring a wiped workspace in size-limited batches, search (case, regular expressions, skipped folders and binary files), which files a multi-file run includes and who gets them, streamed downloads, refusing zip bombs |
 
 ## Checking the UI by hand
 
@@ -51,6 +51,9 @@ Click through this list after a change that touches the client, or before a rele
 - [ ] Remove them: their editor stops reconnecting and they see that they were removed.
 - [ ] Post and delete comments.
 - [ ] Run code in the terminal; run Python with input.
+- [ ] Run a Python file: the first run says it's loading Python, then output appears with "in browser" in the last line. Run it again: it's instant. A `while True: pass` stops after 10 s.
+- [ ] Put `utils.py` next to `main.py` and `import utils` from it: the run works, in the browser and after `runner server`. Same for JavaScript with `require('./utils')`.
+- [ ] Search (the magnifier in the activity bar): results appear as you type; Match case and Regex change them; choosing a result opens the file at that line.
 - [ ] Git panel: status, commit. Upload a zip and a folder; download the workspace and a folder.
 
 **Exam**
@@ -62,6 +65,7 @@ Click through this list after a change that touches the client, or before a rele
 **Contest**
 - [ ] Create a contest with a problem and tests, start it, join as a participant.
 - [ ] Run the samples, then submit: the verdict arrives and the leaderboard updates.
+- [ ] Submit a Python or C++ solution to a problem with several tests: it's judged in about the time of one or two runs. A solution with an infinite loop gets `TLE`, and one that prints a wrong answer on one test gets `WA` on that test only.
 - [ ] As the organizer, block a participant (their editor turns read-only), unblock, and end the contest (every editor turns read-only).
 - [ ] An SQL problem judges correctly.
 
