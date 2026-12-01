@@ -11,8 +11,13 @@ const router = Router();
 // The files next to the one being run (multi-file programs), when the request says which workspace file it is
 // and the person may read that workspace. Any problem: run the file on its own, as before.
 export async function companionsFor(req: Request, from: 'body' | 'query' = 'body'): Promise<Array<{ file: string; code: string }> | undefined> {
-    const { workspaceId, path: filePath, language } = (from === 'body' ? req.body : req.query) ?? {};
-    const userId = (req as any).user?.id as string | undefined;
+    return companionsForParams((from === 'body' ? req.body : req.query) ?? {}, (req as any).user?.id);
+}
+
+export async function companionsForParams(
+    params: { workspaceId?: unknown; path?: unknown; language?: unknown }, userId: string | undefined,
+): Promise<Array<{ file: string; code: string }> | undefined> {
+    const { workspaceId, path: filePath, language } = params;
     if (typeof workspaceId !== 'string' || typeof filePath !== 'string' || typeof language !== 'string') return undefined;
     if (!supportsCompanions(language) || !isValidWorkspaceId(workspaceId) || !canAccessWorkspace(workspaceId, userId)) return undefined;
     try {

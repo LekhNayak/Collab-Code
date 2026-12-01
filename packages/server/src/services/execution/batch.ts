@@ -38,6 +38,8 @@ export interface BatchRecord {
     stdout: string;
     stdoutTruncated: boolean; // larger than EMIT_BYTES_PER_TEST: not reported, the test runs again on its own
     stderr: string;
+    ole?: boolean;       // runner agents: stopped at the output limit
+    oom?: boolean;       // runner agents: the kernel stopped it at the memory limit
 }
 
 // Wandbox cuts off a request whose output is too large (about a megabyte, measured). A test's output is reported

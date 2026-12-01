@@ -85,6 +85,22 @@ describe('batch judging', () => {
         expect(judgeRunFromRecord(rec({ code: null, sig: 6, rss: 64 * 1024 }), cpp)?.kind).toBe('mle');
         // too much output to report, but not over the limit: runs again on its own
         expect(judgeRunFromRecord(rec({ stdoutTruncated: true }), py)).toBeNull();
+        // runner agents stop a program at the output and memory limits themselves, and say so
+        expect(judgeRunFromRecord(rec({ code: null, sig: 9, ole: true }), cpp)?.kind).toBe('ole');
+        expect(judgeRunFromRecord(rec({ code: null, sig: 9, oom: true, rss: 1000 }), cpp)?.kind).toBe('mle');
+    });
+
+    it('describes how a run on a runner ended', async () => {
+        const { runnerRunResult } = await import('../src/services/executionService');
+        const exit = (extra: object) => ({ runner: 'lab', records: [], exit: { ...rec({ stdout: 'out' }), ...extra } });
+        expect(runnerRunResult(exit({}))).toEqual({ status: 'completed', stdout: 'out', stderr: '', exitCode: 0 });
+        expect(runnerRunResult(exit({ code: null, sig: 9, cpu: 12_000 })).stderr).toBe('CPU time limit exceeded');
+        expect(runnerRunResult(exit({ code: null, sig: 9, wallKilled: true, stderr: 'partial' })).stderr).toBe('partial\nTime limit exceeded');
+        expect(runnerRunResult(exit({ code: null, sig: 9, oom: true })).stderr).toBe('Memory limit exceeded');
+        expect(runnerRunResult(exit({ code: null, sig: 6 })).stderr).toBe('Killed by SIGABRT');
+        expect(runnerRunResult({ runner: 'lab', records: [], compile: { ok: false, output: 'main.c:1: error' } }))
+            .toEqual({ status: 'completed', stdout: '', stderr: 'main.c:1: error', exitCode: 1 });
+        expect(runnerRunResult({ runner: 'lab', records: [], error: 'cancelled' })).toEqual({ status: 'failed', error: 'Execution cancelled' });
     });
 
     it('sizes batches to the time limit', () => {

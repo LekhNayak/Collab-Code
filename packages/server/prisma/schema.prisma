@@ -251,6 +251,9 @@ model Contest {
   proctoring      Boolean            @default(false)
   maxTabSwitches  Int                @default(3)
   leaderboard     ContestLeaderboard @default(LIVE)
+  // What submissions are judged on: runner, piston or wandbox. Set when the first one is judged and kept,
+  // so verdicts never change backend mid-contest; the organizer can change it.
+  judgeBackend    String?
   createdAt       DateTime           @default(now())
   updatedAt       DateTime           @updatedAt
 
@@ -331,6 +334,7 @@ model Submission {
   score         Float            @default(0)
   results       Json             @default("[]") // per test: { verdict, timeMs, timeExact, sample, ... }
   compileOutput String?
+  backend       String? // what judged it: runner, piston or wandbox
   createdAt     DateTime         @default(now()) // ranking tie-break uses this, never finishedAt
   startedAt     DateTime?
   finishedAt    DateTime?
@@ -340,7 +344,7 @@ model Submission {
   @@index([contestId, userId, problemId])
   @@index([status, updatedAt]) // stale RUNNING recovery
   @@index([status, createdAt]) // judge claim and queue position: oldest QUEUED first
-  @@index([problemId])         // rejudge a problem, rescale its points
+  @@index([problemId]) // rejudge a problem, rescale its points
   @@index([contestId, status]) // monitor's queued count
 }
 

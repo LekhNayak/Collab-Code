@@ -10,6 +10,8 @@ import { phaseOf } from '../services/contest/access';
 import { attachControl, attachDocSocket, documentAccess, mayListen } from '../collab/rooms';
 import { armContestEnd, contestKey, examKey, registerDocSocket } from './registry';
 import { attachEvents } from '../events/socket';
+import { runnerHub, RUNNER_PATH } from '../services/execution/runnerHub';
+import { attachRunSocket } from '../services/execution/runSocket';
 
 const LOG_CONNECTIONS = (process.env.LOG_REQUESTS ?? (process.env.NODE_ENV === 'production' ? 'errors' : 'all')) === 'all';
 
@@ -35,13 +37,19 @@ export const setupWebSocket = (server: Server) => {
     });
 
     wss.on('connection', (ws: any, req: any, socketConfig: any) => {
-        const { docName, isReadOnly, collab, kind, registryKey, events } = socketConfig as any;
+        const { docName, isReadOnly, collab, kind, registryKey, events, run } = socketConfig as any;
         metrics.wsOpened(kind);
         ws.on('close', () => metrics.wsClosed(kind));
 
         // "This changed" notifications for contest, exam and personal topics (events/socket.ts)
         if (events) {
             attachEvents(ws, events);
+            return;
+        }
+
+        // The terminal's streamed, interactive runs (services/execution/runSocket.ts)
+        if (run) {
+            attachRunSocket(ws, run.userId);
             return;
         }
 
@@ -68,6 +76,11 @@ export const setupWebSocket = (server: Server) => {
         };
         try {
             const url = new URL(request.url || '', 'ws://localhost');
+            // Runner agents prove themselves with their own token, not a user's (services/execution/runnerHub.ts)
+            if (url.pathname === RUNNER_PATH) {
+                runnerHub.handleUpgrade(request, socket, head);
+                return;
+            }
             const token = url.searchParams.get('token');
 
             if (!token) {
@@ -94,6 +107,12 @@ export const setupWebSocket = (server: Server) => {
                 const events = { id: String(decoded.id), role: decoded.role };
                 wss.handleUpgrade(request, socket, head, ws => {
                     wss.emit('connection', ws, request, { kind: 'events', events });
+                });
+                return;
+            }
+            if (mode === 'run') {
+                wss.handleUpgrade(request, socket, head, ws => {
+                    wss.emit('connection', ws, request, { kind: 'run', run: { userId: String(decoded.id) } });
                 });
                 return;
             }
