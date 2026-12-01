@@ -44,8 +44,10 @@ Any registered user can organize a contest from the **Contests** card on the Hub
 
 - Output is compared line by line, ignoring trailing spaces and trailing blank lines.
 - The queue is the `Submission` table, so a restart never loses one. Anything interrupted is judged again.
+- **[Runners](runner.md) (best):** Go programs you run on your own machines. Every language, compiled once per submission, with exact CPU-time and memory limits and no rate limit. Add runners to judge more submissions at once.
 - **Wandbox (default):** free, but it accepts only about 10 runs per minute per IP for the whole server. Python, C and C++ are judged [in batches](code-execution.md#contest-judging-in-batches), many tests per request with exact CPU-time limits, so most problems need only one or two requests. Other languages use one request per test, with approximate time limits.
 - **Piston (recommended for real contests):** set `PISTON_URL`. The sandbox enforces time and memory limits. On the Piston host, raise `PISTON_OUTPUT_MAX_SIZE` (the default allows only 1 KB of output) and set `PISTON_RUN_TIMEOUT` to the longest time limit you want, then set `PISTON_MAX_RUN_MS` on this server to match.
+- **One backend per contest.** It's chosen when the first submission is judged and kept, so time limits mean the same for everyone. The organizer sees it under **Judged on** and can change it. If it goes offline (every runner disconnected), submissions wait in the queue and are judged when a runner is back.
 - Every server connected to the same database judges from the same queue. Run the same version everywhere, and give local development its own database. Otherwise a deployed server running older code can misjudge local submissions.
 
 ## SQL problems

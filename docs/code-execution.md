@@ -2,7 +2,15 @@
 
 [Back to the README](../README.md)
 
-Code runs on the free [Wandbox](https://wandbox.org) API by default, with nothing to set up. Wandbox allows about 10 runs per minute per IP, and every user of the server shares that, so the server paces its own requests:
+Code runs on, in order of preference:
+
+1. **[Runners](runner.md)**: Go programs you start on your own machines. They connect to the server, sandbox every program, and make the terminal interactive.
+2. **Your own Piston**, when `PISTON_URL` is set (an ngrok'd one works too).
+3. **The free [Wandbox](https://wandbox.org) API**, with nothing to set up.
+
+A terminal run goes to a runner that has the language. If none does, or they're all busy for 15 seconds, it goes to Piston or Wandbox. Contest judging stays on one backend per contest (see [Which backend judges a contest](runner.md#which-backend-judges-a-contest)).
+
+Wandbox needs nothing set up. Wandbox allows about 10 runs per minute per IP, and every user of the server shares that, so the server paces its own requests:
 
 - Runs people start go ahead of contest judging, except that judging always gets a share of each minute (3 of the 9 runs by default) while submissions are waiting, so a busy room can't stall a contest.
 - When too many runs are already waiting, new ones get "The code runner is busy right now" instead of waiting for minutes.
@@ -24,6 +32,17 @@ In a collab room, **Python and JavaScript run in your own browser tab** by defau
 
 **Exams always run on the server**, because every run there is logged with a snapshot of the code. Other languages always run on the server.
 
+## Typing into a running program
+
+With a runner connected, a server run in the terminal is interactive:
+
+- Output appears as the program prints it.
+- The prompt changes to `›`: what you type goes to the program's input when you press Enter.
+- **Ctrl+D** ends the input (EOF), and **Ctrl+C** stops the program.
+- A run may wait up to 5 minutes for input, with 10 seconds of CPU time.
+
+Without a runner, the program gets no input, as before. Browser runs can't read input either: the terminal suggests `runner server` when a program tries to.
+
 ## Programs with several files
 
 Running a Python or JavaScript file includes the files next to it in the same folder, so `import utils`, `require('./utils')` and `open('input.txt')` work, both on the server and in the browser.
@@ -43,6 +62,7 @@ On Wandbox, the judge runs many tests in **one** request instead of one request 
 - When the harness can't be used (the output was too large to report, or another language), those tests run one request each, as before.
 - **Run samples** in a contest also sends all samples in one request.
 - With Piston set, judging runs one request per test, as before. `JUDGE_BATCH=false` turns batches off.
+- On [runners](runner.md), every language is judged in batches, up to about 60 seconds of time limits each, with exact CPU time and memory limits.
 
 ## Using your own Piston
 

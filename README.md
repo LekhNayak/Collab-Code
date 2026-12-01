@@ -97,7 +97,7 @@ flowchart LR
 
     subgraph services["Other services"]
         github["GitHub"]
-        runner["Piston or Wandbox<br/>runs code"]
+        runner["Runners, Piston or Wandbox<br/>run code"]
     end
 
     editor <-->|"edits, cursors"| ws
@@ -152,13 +152,14 @@ flowchart TB
     submit["Participant submits"] --> queued["QUEUED"]
     queued -->|"one judge claims it"| running["RUNNING"]
     running -.->|"server restarted,<br/>or silent for 2 minutes"| queued
-    running -->|"code problem"| runner["Piston or Wandbox"]
+    running -->|"code problem"| runner["The contest's backend<br/>runners, Piston or Wandbox"]
     running -->|"SQL problem"| sqlite["SQLite worker<br/>fresh in-memory database"]
     runner --> verdict["Verdict for this test"]
     sqlite --> verdict
     verdict -->|"next test"| running
     verdict -->|"all tests done"| done["DONE<br/>scored"]
     verdict -.->|"runner unavailable<br/>after retries"| failed["ERROR<br/>not scored"]
+    running -.->|"its runner went offline"| queued
 ```
 
 ### Who can do what in a room
@@ -191,11 +192,11 @@ If the owner goes offline, the earliest-promoted co-owner who is connected acts 
 | **Real time** | Yjs (CRDT), y-websocket, WebSockets (`ws`), a custom Monaco binding |
 | **Backend** | Node.js, Express, TypeScript, Prisma, JWT, bcryptjs |
 | **Database** | PostgreSQL ([Neon](https://neon.tech/) in production) |
-| **Running code** | [Piston](https://github.com/engineer-man/piston) (self-hosted) or [Wandbox](https://wandbox.org), and SQLite via sql.js for SQL problems |
+| **Running code** | A Go runner agent (namespaces, cgroups), [Piston](https://github.com/engineer-man/piston) (self-hosted) or [Wandbox](https://wandbox.org), Pyodide in the browser, and SQLite via sql.js for SQL problems |
 | **Git** | [isomorphic-git](https://isomorphic-git.org/), in process |
 | **Hosting** | Vercel (client), Render (server, Docker) |
 
-The repository is an npm workspaces monorepo: `packages/client`, `packages/server` and `packages/shared`.
+The repository is an npm workspaces monorepo: `packages/client`, `packages/server` and `packages/shared`, plus the Go runner in `packages/runner`.
 
 ## Quick start
 
@@ -237,14 +238,15 @@ Open http://localhost:5173 and register an account. Code runs on Wandbox until y
 | [Collab rooms](docs/collab-rooms.md) | Roles, join requests, comments, what happens when the owner leaves |
 | [Contests](docs/contests.md) | Organizing, taking part, judging, SQL problems |
 | [Exams](docs/exams.md) | The proctor's view, the student's view, anti-cheat rules |
-| [Code execution](docs/code-execution.md) | Wandbox, Piston, terminal commands |
+| [Code execution](docs/code-execution.md) | Where code runs, the interactive terminal, batch judging, terminal commands |
+| [Runners](docs/runner.md) | Judging and running code on your own machines, the sandbox, the protocol |
 | [API](docs/api.md) | REST endpoints and WebSocket modes |
 | [Testing](docs/testing.md) | The automated suite, a checklist for the UI, measuring performance |
 | [Troubleshooting](docs/troubleshooting.md) | Common errors and fixes |
 
 ## Good to know
 
-- **Wandbox is rate limited.** Without Piston, the whole server gets about 10 code runs per minute. That's enough to try contests, not to host a real one.
+- **Wandbox is rate limited.** Without a runner or Piston, the whole server gets about 10 code runs per minute. Batch judging makes that go further, but for a real contest connect a [runner](docs/runner.md).
 - **Git history lives on the server's disk.** On Render's free plan that disk is wiped on restart. Files are restored from Postgres, but commits are not.
 - **Give local development its own database.** Servers sharing a database also share the contest queue, so a deployed server can judge your local submissions.
 

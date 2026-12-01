@@ -89,6 +89,7 @@ Except for `/auth/register`, `/auth/login`, `/auth/guest`, `/healthz` and `/inte
 | `GET /contests/:id/submissions`, `/submissions/:sid` | Your submissions, with a verdict per test. |
 | `GET /contests/:id/leaderboard` | Standings. |
 | `GET /contests/:id/monitor`, `POST /contests/:id/participants/:uid/block`, `unblock`, `remove` | Organizer live view and moderation. |
+| `GET /contests/:id/judge-info`, `PUT /contests/:id/judge-backend` | Organizer: what judges the contest (connected runners, limits), and changing it to `runner`, `piston` or `wandbox`. |
 
 ## Sessions and extensions
 
@@ -106,6 +107,8 @@ Except for `/auth/register`, `/auth/login`, `/auth/guest`, `/healthz` and `/inte
 |---|---|
 | `POST /execute/run/direct` | Runs code and returns the result. With `workspaceId` and `path`, Python and JavaScript runs include [the files next to it](code-execution.md#programs-with-several-files). |
 | `GET /execute/companions?workspaceId&path&language` | The files a run of that file would include, for runs in the browser. |
+
+The terminal's interactive runs use the run socket (see below); `GET /internal/metrics` lists connected runners.
 | `POST /execute/run`, `GET /execute/result/:jobId` | Runs code as a job, then fetches its result. |
 
 ## WebSocket
@@ -121,6 +124,8 @@ Connect to `ws://localhost:3001/<code>?token=<jwt>`. Each document connection jo
 | Contest | `/<CT-code>` | The participant's own document. Becomes read-only when they're blocked or the contest ends, and closes (4003) when they're removed. |
 | Contest monitor | `/?mode=contest-monitor&contestId=&participantId=` | Read-only view of a participant's document (organizer). |
 | Events | `/_/events?mode=events` | "This changed" notifications, so pages reload instead of polling. See below. |
+| Run | `/_/run?mode=run` | The terminal's runs: `{t:'start', code, language, workspaceId?, path?}`, then `stdin`, `eof` and `kill`. The server sends `started` (backend, interactive), `out` as the program prints, and `exit`. Interactive only on a runner. |
+| Runners | `/_/runners` | Runner agents, with `Authorization: Bearer <runner token>` instead of a user token. See [Runners](runner.md#protocol). |
 
 ### Events
 

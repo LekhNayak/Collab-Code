@@ -33,6 +33,7 @@ What it covers:
 | `collab.test.ts` | The document server and autosave: edits not echoed to their author, read-only edits dropped, saving to disk and Postgres, the disk winning over stale content, a slow database not blocking the workspace or reverting newer edits, deletes not undone by a save in flight, and the last edits saved on shutdown |
 | `events.test.ts` | Who may subscribe to which events topic, and real actions (a block, a contest ending, an exam join) reaching the right subscribers |
 | `rooms.test.ts` | The room access cache: repeated checks answered from memory, and every role change seen immediately |
+| `runners.test.ts` | Runner agents (a fake one in the test): token checks, runs going to the least busy runner, languages no runner has, contests pinned to a runner, submissions waiting while it's offline and going back to the queue when it drops, a Wandbox contest staying on Wandbox, and the terminal's run socket (streamed output, typing, stopping) |
 | `workspace.test.ts` | Restoring a wiped workspace in size-limited batches, search (case, regular expressions, skipped folders and binary files), which files a multi-file run includes and who gets them, streamed downloads, refusing zip bombs |
 
 ## Checking the UI by hand
@@ -55,6 +56,11 @@ Click through this list after a change that touches the client, or before a rele
 - [ ] Put `utils.py` next to `main.py` and `import utils` from it: the run works, in the browser and after `runner server`. Same for JavaScript with `require('./utils')`.
 - [ ] Search (the magnifier in the activity bar): results appear as you type; Match case and Regex change them; choosing a result opens the file at that line.
 - [ ] Git panel: status, commit. Upload a zip and a folder; download the workspace and a folder.
+
+**Runners** (with a runner connected: [Runners](runner.md))
+- [ ] Run a Python file that calls `input()` after `runner server`: the prompt changes to `›`, typing a line reaches the program, Ctrl+D ends the input and Ctrl+C stops it. The last line says `on <runner name>`.
+- [ ] Run an endless loop on the server: it stops after about 10 seconds with "CPU time limit exceeded".
+- [ ] On a contest's page as the organizer, **Judged on** shows the runners; submit a solution and it's judged on them. Stop the runner and submit again: the submission waits, and is judged once the runner is back.
 
 **Exam**
 - [ ] Create an exam as an admin; join as a student; the student's editor works.

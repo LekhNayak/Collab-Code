@@ -93,7 +93,7 @@ packages/
 │       │   ├── contest/            Leaderboard, verdicts, markdown, SQL tables
 │       │   └── ui/                 Buttons, fields, dialogs and other primitives
 │       ├── contexts/               Theme, toasts, confirm dialogs
-│       ├── run/                    Python (Pyodide) and JavaScript runs in a Web Worker
+│       ├── run/                    Browser runs (Pyodide, Web Worker) and the server run socket
 │       └── hooks/useProctoring.ts  Fullscreen, tab-switch and clipboard rules
 ├── server/                         Express API + WebSocket server
 │   ├── src/
@@ -112,12 +112,18 @@ packages/
 │   │   └── services/
 │   │       ├── GitService.ts       Files on disk and isomorphic-git
 │   │       ├── WorkspaceStore.ts   Durable copy of files in Postgres
-│   │       ├── executionService.ts Piston and Wandbox, rate gate, batch judging
-│   │       ├── execution/          Batch harness (Python, C, C++), files for multi-file runs
+│   │       ├── executionService.ts Runners, Piston and Wandbox, rate gate, batch judging
+│   │       ├── execution/          Runner hub, the terminal's run socket, Wandbox batch harness, multi-file runs
 │   │       ├── search.ts           Workspace search
 │   │       ├── sessionService.ts   IDE sessions
 │   │       ├── extensionRegistry.ts
 │   │       └── contest/            Judge, verdicts, leaderboard, SQL runner, test upload
 │   └── prisma/schema.prisma
+├── runner/                         Go runner agent (docs/runner.md)
+│   ├── cmd/runner/                 Entry point, settings, `runner token`
+│   └── internal/
+│       ├── agent/                  Connection to the server, jobs, streaming
+│       ├── sandbox/                Namespaces, job users, cgroups, limits
+│       └── lang/                   Languages: compile and run commands
 └── shared/                         Shared package
 ```
