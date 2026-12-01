@@ -1,7 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { gitService } from '../services/GitService';
 import * as store from '../services/WorkspaceStore';
-import { withLock } from '../collab/lock';
+import { inDbOrder, withLock } from '../collab/lock';
 import { inWorkspace, persist, canAccessWorkspace } from '../collab/workspace';
 import { filesAccessError } from '../collab/rooms';
 import { openFile, flushWorkspace, liveContent, detachPaths, writeDetached, reloadFromDisk, announceTreeChange } from '../collab/persistence';
@@ -67,7 +67,7 @@ async function roleAccessError(req: Request, id: string): Promise<string | null>
 // Mirrors a bulk change (clone, upload, pull, checkout) into the DB after the response is sent.
 // Queued on the lock, so later requests for the workspace see a consistent DB.
 function persistInBackground(workspaceId: string) {
-    withLock(workspaceId, () => store.syncDiskToDb(workspaceId))
+    withLock(workspaceId, () => inDbOrder(workspaceId, () => store.syncDiskToDb(workspaceId)))
         .catch(err => console.error(`[Store] Failed to persist ${workspaceId}:`, err));
 }
 

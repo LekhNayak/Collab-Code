@@ -1,7 +1,7 @@
 // Shared helpers for routes that touch a workspace's files (git routes, contest routes)
 
 import * as store from '../services/WorkspaceStore';
-import { withLock } from './lock';
+import { inDbOrder, withLock } from './lock';
 
 // Runs fn under the workspace lock, after restoring any persisted files missing from disk.
 // Every route that touches a workspace goes through here (see lock.ts).
@@ -17,10 +17,11 @@ export function inWorkspace<T>(workspaceId: string, fn: () => Promise<T> | T): P
     });
 }
 
-// The disk is the working copy, so a failed DB write-through is logged rather than failing the request
+// The disk is the working copy, so a failed DB write-through is logged rather than failing the request.
+// Queued behind the workspace's other database writes (autosave included), so they land in order.
 export async function persist(workspaceId: string, write: () => Promise<unknown>) {
     try {
-        await write();
+        await inDbOrder(workspaceId, write);
     } catch (err) {
         console.error(`[Store] Failed to persist a change to ${workspaceId}:`, err);
     }
