@@ -1,0 +1,64 @@
+# Applies database migrations, then deploys the API on Render.
+#
+# Render's free plan has no pre-deploy command, and running the Prisma CLI at every boot made each wake-up
+# slower, so migrations run here first and the deploy is triggered only after they succeed
+# (render.yaml has autoDeploy: false).
+#
+# One-time setup (see docs/deployment.md):
+#   Repository secrets:
+#     DATABASE_URL            the Neon connection string (the direct one, not "-pooler")
+#     RENDER_DEPLOY_HOOK_URL  Render dashboard → colab-api → Settings → Deploy Hook
+#   If the database was created with `prisma db push` (before migrations existed), mark the baseline as applied once:
+#     npx prisma migrate resolve --applied 0_init --schema packages/server/prisma/schema.prisma
+#
+# Migrations must be expand-only (add tables, columns, indexes): the old instance keeps serving until the new
+# one is up, so it must still work against the new schema.
+
+name: Deploy server
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - packages/server/**
+      - packages/shared/**
+      - Dockerfile
+      - start.sh
+      - package-lock.json
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-server
+  cancel-in-progress: false
+
+jobs:
+  migrate-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+      PRISMA_HIDE_UPDATE_MESSAGE: '1'
+    steps:
+      - name: Check configuration
+        run: |
+          if [ -z "$DATABASE_URL" ] || [ -z "$RENDER_DEPLOY_HOOK_URL" ]; then
+            echo "::error::Set the DATABASE_URL and RENDER_DEPLOY_HOOK_URL repository secrets (see docs/deployment.md)."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install server dependencies
+        run: npm ci --workspace packages/server --include-workspace-root
+
+      - name: Apply migrations
+        run: npx prisma migrate deploy --schema packages/server/prisma/schema.prisma
+
+      - name: Deploy on Render
+        run: curl --fail --silent --show-error -X POST "$RENDER_DEPLOY_HOOK_URL" > /dev/null

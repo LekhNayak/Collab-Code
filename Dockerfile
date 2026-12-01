@@ -42,13 +42,10 @@ COPY --from=builder /app/packages/server/prisma ./packages/server/prisma
 # Generated Prisma query engine (created by prisma generate, not npm install)
 COPY --from=builder /app/node_modules/.prisma ./node_modules/.prisma
 
-# Prisma CLI — needed to run db push at startup
-COPY --from=builder /app/node_modules/prisma ./node_modules/prisma
-COPY --from=builder /app/node_modules/.bin/prisma ./node_modules/.bin/prisma
-
-# Startup script: runs prisma db push then starts the server
+# Startup script: starts the server. Migrations run before the deploy (GitHub Action), not at boot,
+# so the Prisma CLI isn't in this image. The sed strips CRs in case the file was checked out on Windows.
 COPY start.sh ./start.sh
-RUN chmod +x start.sh
+RUN sed -i 's/\r$//' start.sh && chmod +x start.sh
 
 RUN mkdir -p /data
 

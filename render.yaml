@@ -23,7 +23,9 @@ services:
     dockerfilePath: ./Dockerfile
     dockerContext: .
     healthCheckPath: /healthz
-    autoDeploy: true
+    # Deploys are triggered by .github/workflows/deploy-server.yml after it applies database migrations.
+    # Set this back to true only if you run migrations some other way.
+    autoDeploy: false
     buildFilter:
       paths:
         - packages/server/**
@@ -48,6 +50,14 @@ services:
       # PISTON_RUN_TIMEOUT on the Piston host, and PISTON_MAX_RUN_MS here to match (see README "Contests").
       - key: PISTON_URL
         sync: false
+      # Optional extra headers for the Piston host, e.g. a tunnel's bypass or an auth header:
+      #   {"Authorization":"Bearer x"}   or   bypass-tunnel-reminder: 1
+      # (ngrok's free-plan header is always sent, so an ngrok URL needs nothing here)
+      - key: PISTON_HEADERS
+        sync: false
+      # Bearer token for GET /internal/metrics (memory, event-loop lag, DB queries per minute, sockets)
+      - key: METRICS_TOKEN
+        generateValue: true
     # Workspace files live under DATA_DIR. On the free plan that directory is wiped whenever
     # the service restarts, redeploys or spins down after 15 idle minutes; files, sessions and
     # custom extensions are restored from Postgres, but git history (.git) is not. To keep git
