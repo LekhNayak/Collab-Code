@@ -103,13 +103,16 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
 
     // Moving between read-only and editing changes which of this client's updates the server accepts. Reconnecting the
     // document socket re-syncs both sides, so edits dropped while read-only can't leave later ones stuck.
+    // Only while still inside: when someone is removed, write access also flips, but their connection is being torn
+    // down, and reconnecting it would bring back a provider that is no longer in use.
     const wasWriter = useRef(access.canWrite);
     useEffect(() => {
         if (wasWriter.current === access.canWrite) return;
         wasWriter.current = access.canWrite;
+        if (access.status !== 'active') return;
         collab?.provider.disconnect();
         collab?.provider.connect();
-    }, [access.canWrite, collab]);
+    }, [access.canWrite, access.status, collab]);
 
     // Tell owners and co-owners when someone asks to join
     const waitingCount = access.state?.members.filter(m => m.status === 'PENDING').length ?? 0;
