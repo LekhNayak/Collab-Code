@@ -4,6 +4,7 @@ dotenv.config();
 import { app, allowedOrigins } from './app';
 import { setupWebSocket } from './socket/index';
 import { flushAll } from './collab/persistence';
+import { freezeAllDocuments } from './collab/yws';
 import { importLegacySessions } from './services/sessionService';
 import { loadCustomExtensions } from './services/extensionRegistry';
 import { startJudge, stopJudge } from './services/contest/judge';
@@ -34,6 +35,10 @@ const shutdown = async (signal: string) => {
     const work = async () => {
         // Submissions being judged go straight back to the queue for the next instance
         await stopJudge();
+        // Stop accepting edits so nothing changes during the last saves; clients keep what they type and send it
+        // to the next instance when they reconnect
+        freezeAllDocuments();
+        // Every open document, the final saves of ones whose last client just left, and every queued database write
         await flushAll();
         await prisma.$disconnect();
     };

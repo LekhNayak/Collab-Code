@@ -1,0 +1,207 @@
+// The Yjs WebSocket server: one shared Y.Doc per document name, kept in sync with every connected client.
+//
+// A trimmed TypeScript copy of y-websocket 1.5's bin/utils.js (same wire protocol, so the y-websocket client is
+// unchanged), with these differences:
+//  - a connection's own document updates aren't sent back to it (they were echoed to the sender on every
+//    keystroke). Awareness still goes to everyone, the sender included: the client drops a connection after 30 s
+//    without a message, and a person alone in a document only hears their own awareness renewals.
+//  - read-only connections: document updates from a connection with `readOnly` set are dropped, checked on every
+//    message so a role change applies to the open connection (it used to be a monkeypatch on ws.on)
+//  - the final save when the last client leaves is tracked, so a shutdown waits for it instead of cutting it off
+//  - a cap on live documents, so a burst of connections can't exhaust the memory of a small instance
+//  - no LevelDB persistence and no HTTP callbacks (collab/persistence.ts does the saving)
+
+import * as Y from 'yjs';
+import * as syncProtocol from 'y-protocols/sync';
+import * as awarenessProtocol from 'y-protocols/awareness';
+import * as encoding from 'lib0/encoding';
+import * as decoding from 'lib0/decoding';
+import type WebSocket from 'ws';
+
+const MESSAGE_SYNC = 0;
+const MESSAGE_AWARENESS = 1;
+const PING_MS = 30_000;
+// Beyond this many documents in memory, new ones are refused with 1013 ("try again later"); clients retry
+const MAX_LIVE_DOCS = Number(process.env.MAX_LIVE_DOCS) || 300;
+
+export type DocConnection = WebSocket & { readOnly?: boolean };
+
+export interface Persistence {
+    bindState(docName: string, doc: WSSharedDoc): void;
+    writeState(docName: string, doc: WSSharedDoc): Promise<void>;
+}
+
+let persistence: Persistence | null = null;
+export const setPersistence = (p: Persistence | null) => {
+    persistence = p;
+};
+
+export const docs = new Map<string, WSSharedDoc>();
+
+// Final saves of documents whose last client left: shutdown waits for these
+const finalSaves = new Set<Promise<void>>();
+export const pendingFinalSaves = () => Promise.all([...finalSaves]).then(() => undefined);
+
+export class WSSharedDoc extends Y.Doc {
+    readonly name: string;
+    // Each connection and the awareness client ids it controls (removed when it closes)
+    readonly conns = new Map<DocConnection, Set<number>>();
+    readonly awareness: awarenessProtocol.Awareness;
+
+    constructor(name: string) {
+        super({ gc: true });
+        this.name = name;
+        this.awareness = new awarenessProtocol.Awareness(this);
+        this.awareness.setLocalState(null);
+
+        this.awareness.on('update', ({ added, updated, removed }: { added: number[]; updated: number[]; removed: number[] }, conn: DocConnection | null) => {
+            const changed = added.concat(updated, removed);
+            if (conn !== null) {
+                const controlled = this.conns.get(conn);
+                if (controlled) {
+                    added.forEach(id => controlled.add(id));
+                    removed.forEach(id => controlled.delete(id));
+                }
+            }
+            const encoder = encoding.createEncoder();
+            encoding.writeVarUint(encoder, MESSAGE_AWARENESS);
+            encoding.writeVarUint8Array(encoder, awarenessProtocol.encodeAwarenessUpdate(this.awareness, changed));
+            const message = encoding.toUint8Array(encoder);
+            this.conns.forEach((_, c) => send(this, c, message));
+        });
+
+        this.on('update', (update: Uint8Array, origin: unknown) => {
+            const encoder = encoding.createEncoder();
+            encoding.writeVarUint(encoder, MESSAGE_SYNC);
+            syncProtocol.writeUpdate(encoder, update);
+            const message = encoding.toUint8Array(encoder);
+            // The connection that sent this update already has it
+            this.conns.forEach((_, c) => {
+                if (c !== origin) send(this, c, message);
+            });
+        });
+    }
+}
+
+function getYDoc(name: string): WSSharedDoc {
+    let doc = docs.get(name);
+    if (!doc) {
+        doc = new WSSharedDoc(name);
+        persistence?.bindState(name, doc);
+        docs.set(name, doc);
+    }
+    return doc;
+}
+
+// Sync step 2 (a client's whole state) and updates: the messages that change the document
+const changesDocument = (message: Uint8Array) => message[0] === MESSAGE_SYNC && message[1] !== syncProtocol.messageYjsSyncStep1;
+
+function onMessage(conn: DocConnection, doc: WSSharedDoc, message: Uint8Array) {
+    // Read-only people still receive the document and share their cursor; their edits are dropped
+    if (conn.readOnly && changesDocument(message)) return;
+    try {
+        const encoder = encoding.createEncoder();
+        const decoder = decoding.createDecoder(message);
+        switch (decoding.readVarUint(decoder)) {
+            case MESSAGE_SYNC:
+                encoding.writeVarUint(encoder, MESSAGE_SYNC);
+                syncProtocol.readSyncMessage(decoder, encoder, doc, conn);
+                // Only reply when there is something after the message type
+                if (encoding.length(encoder) > 1) send(doc, conn, encoding.toUint8Array(encoder));
+                break;
+            case MESSAGE_AWARENESS:
+                awarenessProtocol.applyAwarenessUpdate(doc.awareness, decoding.readVarUint8Array(decoder), conn);
+                break;
+        }
+    } catch (err) {
+        console.error(`[Collab] Bad message on ${doc.name}:`, err);
+    }
+}
+
+function closeConn(doc: WSSharedDoc, conn: DocConnection) {
+    const controlled = doc.conns.get(conn);
+    if (controlled) {
+        doc.conns.delete(conn);
+        awarenessProtocol.removeAwarenessStates(doc.awareness, [...controlled], null);
+        if (doc.conns.size === 0) {
+            docs.delete(doc.name);
+            const save = (persistence ? persistence.writeState(doc.name, doc) : Promise.resolve())
+                .catch(err => console.error(`[Collab] Final save of ${doc.name} failed:`, err))
+                .finally(() => {
+                    finalSaves.delete(save);
+                    doc.destroy();
+                });
+            finalSaves.add(save);
+        }
+    }
+    conn.close();
+}
+
+function send(doc: WSSharedDoc, conn: DocConnection, message: Uint8Array) {
+    if (conn.readyState !== conn.CONNECTING && conn.readyState !== conn.OPEN) {
+        closeConn(doc, conn);
+        return;
+    }
+    try {
+        conn.send(message, err => {
+            if (err) closeConn(doc, conn);
+        });
+    } catch {
+        closeConn(doc, conn);
+    }
+}
+
+/** Connects a WebSocket to the shared document `docName` */
+export function setupWSConnection(conn: DocConnection, docName: string) {
+    if (!docs.has(docName) && docs.size >= MAX_LIVE_DOCS) {
+        conn.close(1013, 'Server busy, try again shortly');
+        return;
+    }
+    conn.binaryType = 'arraybuffer';
+    const doc = getYDoc(docName);
+    doc.conns.set(conn, new Set());
+    conn.on('message', (data: ArrayBuffer) => onMessage(conn, doc, new Uint8Array(data)));
+
+    // A connection whose other end vanished is closed after a missed pong
+    let pongReceived = true;
+    const pinger = setInterval(() => {
+        if (!pongReceived) {
+            if (doc.conns.has(conn)) closeConn(doc, conn);
+            clearInterval(pinger);
+        } else if (doc.conns.has(conn)) {
+            pongReceived = false;
+            try {
+                conn.ping();
+            } catch {
+                closeConn(doc, conn);
+                clearInterval(pinger);
+            }
+        }
+    }, PING_MS);
+    conn.on('close', () => {
+        closeConn(doc, conn);
+        clearInterval(pinger);
+    });
+    conn.on('pong', () => {
+        pongReceived = true;
+    });
+
+    // Start syncing: our state vector, and who is here
+    const encoder = encoding.createEncoder();
+    encoding.writeVarUint(encoder, MESSAGE_SYNC);
+    syncProtocol.writeSyncStep1(encoder, doc);
+    send(doc, conn, encoding.toUint8Array(encoder));
+    const states = doc.awareness.getStates();
+    if (states.size > 0) {
+        const awarenessEncoder = encoding.createEncoder();
+        encoding.writeVarUint(awarenessEncoder, MESSAGE_AWARENESS);
+        encoding.writeVarUint8Array(awarenessEncoder, awarenessProtocol.encodeAwarenessUpdate(doc.awareness, [...states.keys()]));
+        send(doc, conn, encoding.toUint8Array(awarenessEncoder));
+    }
+}
+
+/** Shutdown: stop accepting edits on every open document, so nothing changes while the last saves run.
+ *  Clients keep their edits and send them to the next instance when they reconnect. */
+export function freezeAllDocuments() {
+    docs.forEach(doc => doc.conns.forEach((_, conn) => { conn.readOnly = true; }));
+}
