@@ -9,7 +9,9 @@ import * as store from '../services/WorkspaceStore';
 import { inWorkspace, persist } from '../collab/workspace';
 import { openFile } from '../collab/persistence';
 import { contestRunLimiter, contestSubmitLimiter, contestEventLimiter } from '../middleware/rateLimiter';
-import { runForJudge, judgeBackend, PISTON_MAX_RUN_MS, executionBacklog } from '../services/executionService';
+import {
+    runForJudge, runBatchForJudge, canBatch, judgeBackend, PISTON_MAX_RUN_MS, executionBacklog, type JudgeRun,
+} from '../services/executionService';
 import {
     HttpError, handle, requireAccount, loadOwned, loadAccess, assertCanCompete, assertCanSeeProblems,
     phaseOf, contestWorkspaceId, withUniqueCode,
@@ -700,10 +702,23 @@ router.post('/:id/run', contestRunLimiter, handle(async (req, res) => {
         take: MAX_SAMPLE_RUNS,
     });
     if (samples.length === 0) throw new HttpError(400, 'This problem has no sample tests. Use custom input instead.');
+    // All samples in one request when the language allows it (instead of one per sample)
+    let batched: Array<JudgeRun | null> = [];
+    if (canBatch(language.id)) {
+        const batch = await runBatchForJudge({
+            code, language: language.id, inputs: samples.map(s => s.input),
+            timeLimitMs: limits.timeLimitMs, memoryLimitMb: limits.memoryLimitMb, stopAfterTle: true,
+            priority: PRIORITY_INTERACTIVE, signal: limits.signal,
+        });
+        if (batch.kind === 'runs') batched = batch.runs;
+        else if (batch.kind === 'ce') {
+            batched = [{ kind: 'ce', stdout: '', stderr: '', compileOutput: batch.compileOutput, timeMs: 0, timeExact: false }];
+        }
+    }
     const results = [];
     let compileOutput: string | null = null;
-    for (const sample of samples) {
-        const run = await runForJudge({ code, language: language.id, stdin: sample.input, ...limits });
+    for (const [i, sample] of samples.entries()) {
+        const run = batched[i] ?? await runForJudge({ code, language: language.id, stdin: sample.input, ...limits });
         const verdict = verdictForRun(run, sample.expectedOutput);
         results.push({
             verdict,

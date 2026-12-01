@@ -4,13 +4,22 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 // (vi.hoisted runs before the imports, so the judge module reads the short heartbeat.)
 const fakeRun = vi.hoisted(() => {
     process.env.JUDGE_HEARTBEAT_MS = '200';
-    return { impl: null as null | ((req: any) => Promise<any>) };
+    return {
+        impl: null as null | ((req: any) => Promise<any>),
+        // batches: unsupported unless a test says otherwise, so tests judge one by one
+        batch: null as null | ((req: any) => Promise<any>),
+        batchCalls: [] as any[],
+    };
 });
 vi.mock('../src/services/executionService', async importOriginal => {
     const original: any = await importOriginal();
     return {
         ...original,
         runForJudge: (req: any) => (fakeRun.impl ? fakeRun.impl(req) : original.runForJudge(req)),
+        runBatchForJudge: (req: any) => {
+            fakeRun.batchCalls.push(req);
+            return fakeRun.batch ? fakeRun.batch(req) : Promise.resolve({ kind: 'unsupported' });
+        },
     };
 });
 
@@ -35,6 +44,8 @@ beforeAll(async () => {
 beforeEach(async () => {
     await prisma.submission.deleteMany();
     fakeRun.impl = null;
+    fakeRun.batch = null;
+    fakeRun.batchCalls = [];
     startJudge();
 });
 
@@ -124,6 +135,54 @@ describe('judging', () => {
         hubUnsubscribe(`user:${userId}`, listener);
         // after finishing, the judge goes quiet again
         await waitFor(() => judgeActivity().judging === 0 && !judgeActivity().pumping);
+    });
+
+    it('judges tests in batches, samples apart from hidden tests, and runs unreported tests on their own', async () => {
+        const { contest, problem } = await createLiveContest(ownerId, {
+            tests: [
+                { input: '1\n', expectedOutput: '1\n', isSample: true },
+                { input: '2\n', expectedOutput: '2\n' },
+                { input: '3\n', expectedOutput: '3\n' },
+                { input: '4\n', expectedOutput: 'wrong\n' },
+            ],
+        });
+        // The batch echoes each input, except it can't report the third hidden test (output too large)
+        fakeRun.batch = async req => ({
+            kind: 'runs',
+            runs: req.inputs.map((input: string) => (input === '4\n' ? null : ok(input))),
+        });
+        const single: string[] = [];
+        fakeRun.impl = async req => {
+            single.push(req.stdin);
+            return ok(req.stdin);
+        };
+        const sub = await createSubmission(contest.id, problem.id, userId);
+        pumpJudge();
+        const done = await waitFor(async () => {
+            const row = await prisma.submission.findUniqueOrThrow({ where: { id: sub.id } });
+            return row.status === 'DONE' ? row : null;
+        });
+
+        expect(fakeRun.batchCalls.map(c => c.inputs)).toEqual([['1\n'], ['2\n', '3\n', '4\n']]);
+        expect(single).toEqual(['4\n']); // only the unreported test ran alone
+        expect(done.passed).toBe(3);
+        expect(done.verdict).toBe('PARTIAL'); // 3 of 4: the last test's output is wrong
+    });
+
+    it('stops at a compile error found by a batch', async () => {
+        const { contest, problem } = await createLiveContest(ownerId, {
+            tests: [{ input: '1\n', expectedOutput: '1\n' }, { input: '2\n', expectedOutput: '2\n' }],
+        });
+        fakeRun.batch = async () => ({ kind: 'ce', compileOutput: 'error: expected ;' });
+        const sub = await createSubmission(contest.id, problem.id, userId);
+        pumpJudge();
+        const done = await waitFor(async () => {
+            const row = await prisma.submission.findUniqueOrThrow({ where: { id: sub.id } });
+            return row.status === 'DONE' ? row : null;
+        });
+        expect(done.verdict).toBe('CE');
+        expect(done.compileOutput).toContain('expected ;');
+        expect(fakeRun.batchCalls).toHaveLength(1);
     });
 
     it('stops, without writing, when its claim is taken away (rejudge or recovery)', async () => {

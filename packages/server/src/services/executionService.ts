@@ -4,6 +4,9 @@
 //    Piston with the usual language packages works without matching versions here.
 //  - Wandbox (https://wandbox.org, free, no key) otherwise. The public emkc.org Piston API is whitelist-only.
 import { metrics } from '../metrics';
+import {
+    batchCompilerOptions, batchFiles, batchHarness, batchLanguageOf, parseBatchOutput, SIGXCPU, SIGXFSZ, type BatchRecord,
+} from './execution/batch';
 
 const PISTON_URL = process.env.PISTON_URL?.replace(/\/$/, '');
 const WANDBOX_URL = (process.env.WANDBOX_URL || 'https://wandbox.org/api').replace(/\/$/, '');
@@ -51,6 +54,7 @@ export interface ExecutionRequest {
     stdin?: string;
     args?: string[];
     signal?: AbortSignal; // e.g. the HTTP client went away: stop waiting for a Wandbox slot
+    files?: Array<{ file: string; code: string }>; // more files next to the program (execution/companions.ts)
 }
 
 export interface ExecutionResult {
@@ -223,7 +227,7 @@ const withTimeout = (ms: number, signal?: AbortSignal) =>
 async function runOnPiston(langConfig: LangConfig, request: ExecutionRequest, started: { at: number }): Promise<BackendResult> {
     started.at = Date.now();
     const response = await pistonExecute(langConfig, {
-        files: [{ content: request.code }],
+        files: [{ content: request.code }, ...(request.files ?? []).map(f => ({ name: f.file, content: f.code }))],
         stdin: request.stdin || '',
         args: request.args || [],
         run_timeout: PISTON_MAX_RUN_MS,
@@ -395,6 +399,7 @@ async function runOnWandbox(langConfig: LangConfig, request: ExecutionRequest, s
             code,
             stdin: request.stdin || '',
             'runtime-option-raw': (request.args || []).join('\n'),
+            ...(request.files?.length ? { codes: request.files } : {}),
         }),
     });
 
@@ -586,4 +591,126 @@ async function judgeOnWandbox(langConfig: LangConfig, request: JudgeRequest): Pr
     if (signal) return { ...base, kind: /kill|cpu time|xcpu/i.test(signal) ? 'tle' : 're' };
     if (status !== '0') return { ...base, kind: 're' };
     return { ...base, kind: 'ok' };
+}
+
+// ─── Batch judging (services/execution/batch.ts) ────────────────────────────
+// Many tests of one submission in one Wandbox request: Python, C and C++. A 10-test submission costs one request
+// instead of ten (and C/C++ compile once), against Wandbox's ~10 requests a minute.
+
+export type BatchResult =
+    | { kind: 'unsupported' }                                   // judge these tests one by one
+    | { kind: 'ce'; compileOutput: string }
+    | { kind: 'ie'; retryable: boolean; message: string }
+    | { kind: 'runs'; runs: Array<JudgeRun | null> };           // null: not reported, run that test on its own
+
+export interface BatchJudgeRequest {
+    code: string;
+    language: string;
+    inputs: string[];
+    timeLimitMs: number;
+    memoryLimitMb?: number | null;
+    stopAfterTle: boolean;
+    priority?: number;
+    signal?: AbortSignal;
+}
+
+// How much time a batch may take on Wandbox, beyond compiling
+export const WANDBOX_BATCH_BUDGET_MS = Number(process.env.WANDBOX_BATCH_BUDGET_MS) || 15_000;
+// Inputs sent in one batch
+export const BATCH_MAX_INPUT_BYTES = 1024 * 1024;
+
+export const canBatch = (language: string) => !PISTON_URL && batchLanguageOf(language) !== null && process.env.JUDGE_BATCH !== 'false';
+
+const SIGNAL_NAMES: Record<number, string> = { 6: 'SIGABRT', 8: 'SIGFPE', 9: 'SIGKILL', 11: 'SIGSEGV', 24: 'SIGXCPU', 25: 'SIGXFSZ' };
+
+/** How the judge sees one test of a batch (null: run it again on its own) */
+export function judgeRunFromRecord(record: BatchRecord, request: Pick<BatchJudgeRequest, 'timeLimitMs' | 'memoryLimitMb' | 'language'>): JudgeRun | null {
+    const python = batchLanguageOf(request.language) === 'python';
+    const { stdout, stderr } = record;
+    const base = {
+        stdout,
+        stderr,
+        exitCode: record.code ?? undefined,
+        signal: record.sig ? SIGNAL_NAMES[record.sig] ?? `signal ${record.sig}` : undefined,
+        timeMs: record.cpu,
+        timeExact: true, // CPU time from the operating system, not wall time over the network
+    };
+    const failed = record.sig !== null || record.code !== 0;
+    if (record.wallKilled || record.sig === SIGXCPU || record.cpu > request.timeLimitMs) return { ...base, kind: 'tle' };
+    if (record.sig === SIGXFSZ || (python && failed && /File too large/.test(stderr))) return { ...base, kind: 'ole' };
+    if (record.stdoutTruncated) return null;
+    if (python && !stdout && failed && /\b(SyntaxError|IndentationError|TabError)\b/.test(stderr)) {
+        return { ...base, kind: 'ce', compileOutput: stderr };
+    }
+    const memoryKb = request.memoryLimitMb ? request.memoryLimitMb * 1024 : null;
+    if (failed && memoryKb && (record.rss >= 0.9 * memoryKb || /MemoryError|bad_alloc/.test(stderr))) return { ...base, kind: 'mle' };
+    if (memoryKb && record.rss > memoryKb) return { ...base, kind: 'mle' };
+    if (python && record.code === 127 && !stderr) return { ...base, kind: 'ie', message: 'The runner could not start Python', retryable: true };
+    if (failed) return { ...base, kind: 're' };
+    if (stdout.length > MAX_JUDGE_OUTPUT) return { ...base, kind: 'ole' };
+    return { ...base, kind: 'ok' };
+}
+
+export async function runBatchForJudge(request: BatchJudgeRequest): Promise<BatchResult> {
+    const batchLanguage = batchLanguageOf(request.language);
+    const langConfig = LANG_MAP[request.language.toLowerCase()];
+    if (!canBatch(request.language) || !batchLanguage || !langConfig) return { kind: 'unsupported' };
+
+    const limits = {
+        cpuMs: request.timeLimitMs,
+        wallMs: request.timeLimitMs * 2 + 1000,
+        outputBytes: MAX_JUDGE_OUTPUT,
+        memoryMb: request.memoryLimitMb ?? null,
+        stopAfterTle: request.stopAfterTle,
+    };
+    const compilers = await getWandboxCompilers();
+    const compiler = compilers.get(langConfig.wandbox.language) || langConfig.wandbox.fallback;
+    const body: Record<string, unknown> = {
+        compiler,
+        code: batchHarness(batchLanguage),
+        codes: batchFiles(batchLanguage, request.code, request.inputs, limits),
+    };
+    const options = batchCompilerOptions(batchLanguage);
+    if (options) body['compiler-option-raw'] = options;
+
+    try {
+        await wandboxGate.acquire(request.priority ?? 0, request.signal);
+    } catch (error: any) {
+        return { kind: 'ie', retryable: false, message: error.message };
+    }
+    let response: Response;
+    try {
+        response = await fetch(`${WANDBOX_URL}/compile.json`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: withTimeout(langConfig.wandbox.compileMs + request.inputs.length * limits.wallMs + 8000, request.signal),
+            body: JSON.stringify(body),
+        });
+    } catch (error: any) {
+        return { kind: 'ie', retryable: !request.signal?.aborted, message: error.message };
+    }
+    metrics.execution(`wandbox:batch`);
+    if (response.status === 429) wandboxGate.saturate();
+    if (!response.ok) {
+        const text = (await response.text()).slice(0, 300);
+        return { kind: 'ie', retryable: response.status >= 500 || response.status === 429, message: `Execution backend error (${response.status}): ${text}` };
+    }
+    const data = await response.json();
+    const output: string = data.program_output || '';
+    const records = parseBatchOutput(output);
+
+    if (records.length === 0 && data.compiler_error && String(data.status) !== '0') {
+        // An error in the harness itself (prog.c / prog.cc) isn't the participant's fault: judge one by one
+        if (/\bprog\.cc?\b/.test(data.compiler_error)) return { kind: 'unsupported' };
+        return { kind: 'ce', compileOutput: data.compiler_error };
+    }
+    const byIndex = new Map(records.map(r => [r.i, r]));
+    const runs = request.inputs.map((_, i) => {
+        const record = byIndex.get(i);
+        return record ? judgeRunFromRecord(record, request) : null;
+    });
+    // Stopped early (a TLE, or a syntax error on the first test): what's left isn't run, so leave it out
+    const last = Math.max(-1, ...records.map(r => r.i));
+    const stoppedEarly = last >= 0 && runs[last] && (runs[last]!.kind === 'tle' || runs[last]!.kind === 'ce');
+    return { kind: 'runs', runs: stoppedEarly ? runs.slice(0, last + 1) : runs };
 }

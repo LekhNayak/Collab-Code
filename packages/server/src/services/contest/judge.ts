@@ -12,7 +12,10 @@
 
 import type { Prisma, Problem, Submission, TestCase, Verdict } from '@prisma/client';
 import prisma from '../../db';
-import { runForJudge, judgeBackend, type JudgeRun } from '../executionService';
+import {
+    runForJudge, runBatchForJudge, canBatch, judgeBackend, WANDBOX_BATCH_BUDGET_MS, BATCH_MAX_INPUT_BYTES, type JudgeRun,
+} from '../executionService';
+import { batchSize } from '../execution/batch';
 import { clip, clipTable, outputsMatch, overallVerdict, parseSqlTable, resultsMatch, scoreFor, type SqlTable } from './verdict';
 import { runSql, type SqlRun } from './sqlRunner';
 import { invalidateLeaderboard } from './leaderboard';
@@ -100,8 +103,8 @@ interface TestOutcome {
     failure?: string;       // IE: the execution backend failed
 }
 
-async function judgeCodeTest(submission: Submission, problem: Problem, test: TestCase, signal: AbortSignal): Promise<TestOutcome> {
-    const run = await runTest({
+async function judgeCodeTest(submission: Submission, problem: Problem, test: TestCase, signal: AbortSignal, batched?: JudgeRun): Promise<TestOutcome> {
+    const run = batched ?? await runTest({
         code: submission.code,
         language: submission.language,
         stdin: test.input,
@@ -139,6 +142,58 @@ async function judgeSqlTest(submission: Submission, problem: Problem, test: Test
         },
         failure: verdict === 'IE' ? run.message || 'The test data could not be loaded' : undefined,
     };
+}
+
+// The tests from `index` that go in one batch: consecutive, all samples or all hidden (a program could print a
+// hidden input where a sample's output is shown), within the runner's time budget and an input size cap
+export function nextBatchGroup(tests: TestCase[], index: number, timeLimitMs: number): TestCase[] {
+    const size = batchSize(timeLimitMs, WANDBOX_BATCH_BUDGET_MS);
+    const group: TestCase[] = [];
+    let bytes = 0;
+    for (let i = index; i < tests.length && group.length < size; i++) {
+        if (tests[i].isSample !== tests[index].isSample) break;
+        const inputBytes = Buffer.byteLength(tests[i].input);
+        if (group.length > 0 && bytes + inputBytes > BATCH_MAX_INPUT_BYTES) break;
+        group.push(tests[i]);
+        bytes += inputBytes;
+    }
+    return group;
+}
+
+// Runs the next group of tests in one request and records what came back. Returns whether to keep batching
+// (false: this language or program can't be batched, judge test by test).
+async function judgeNextBatch(
+    submission: Submission, problem: Problem, tests: TestCase[], index: number, batched: Map<string, JudgeRun | null>, signal: AbortSignal,
+): Promise<boolean> {
+    const group = nextBatchGroup(tests, index, problem.timeLimitMs);
+    const request = {
+        code: submission.code,
+        language: submission.language,
+        inputs: group.map(t => t.input),
+        timeLimitMs: problem.timeLimitMs,
+        memoryLimitMb: problem.memoryLimitMb,
+        stopAfterTle: STOP_AFTER_TLE,
+        priority: PRIORITY_JUDGE,
+        signal,
+    };
+    let result = await runBatchForJudge(request);
+    for (const delay of RETRY_DELAYS_MS) {
+        if (result.kind !== 'ie' || !result.retryable || signal.aborted) break;
+        await sleep(delay);
+        result = await runBatchForJudge(request);
+    }
+    if (result.kind === 'unsupported') return false;
+    if (result.kind === 'ce') {
+        const run: JudgeRun = { kind: 'ce', stdout: '', stderr: '', compileOutput: result.compileOutput, timeMs: 0, timeExact: false };
+        group.forEach(t => batched.set(t.id, run));
+    } else if (result.kind === 'ie') {
+        const run: JudgeRun = { kind: 'ie', stdout: '', stderr: '', timeMs: 0, timeExact: false, message: result.message };
+        group.forEach(t => batched.set(t.id, run));
+    } else {
+        // Tests the batch didn't report (cut off, or output too large to report) get null: they run on their own
+        group.forEach((t, i) => batched.set(t.id, result.runs[i] ?? null));
+    }
+    return true;
 }
 
 let accepting = true;
@@ -275,15 +330,23 @@ async function judgeClaimed(id: string, claimedAt: Date, signal: AbortSignal) {
     let backendFailure: string | null = null;
     let lastSave = Date.now();
 
-    for (const test of tests) {
+    // Tests judged in batches (several in one request to the runner), filled in a group at a time; null means the
+    // batch couldn't report that test, which then runs on its own
+    const batched = new Map<string, JudgeRun | null>();
+    let batching = problem.kind === 'CODE' && canBatch(submission.language);
+
+    for (const [index, test] of tests.entries()) {
         if (signal.aborted) return; // the claim is gone: whoever holds it now writes the result
         if (skipRest) {
             results.push({ verdict: skipRest, timeMs: null, timeExact: false, sample: test.isSample });
             continue;
         }
+        if (batching && !batched.has(test.id)) {
+            batching = await judgeNextBatch(submission, problem, tests, index, batched, signal);
+        }
         const outcome = problem.kind === 'SQL'
             ? await judgeSqlTest(submission, problem, test)
-            : await judgeCodeTest(submission, problem, test, signal);
+            : await judgeCodeTest(submission, problem, test, signal, batched.get(test.id) ?? undefined);
         const { verdict } = outcome.result;
         if (verdict === 'AC') passed++;
         results.push(outcome.result);
