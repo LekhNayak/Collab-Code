@@ -37,6 +37,28 @@ jobs:
       - run: npm run type-check --workspace packages/server
       - run: npm test --workspace packages/server
 
+  runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: packages/runner
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: packages/runner/go.mod
+          cache-dependency-path: packages/runner/go.sum
+      - run: go vet ./...
+      - run: test -z "$(gofmt -l .)"
+      # The sandbox tests need root (isolated mode): build the test binary, then run it with sudo from a folder
+      # the sandbox users can read
+      - run: go test ./cmd/... ./internal/lang
+      - run: |
+          go test -c -o /tmp/runner-test/agent.test ./internal/agent
+          chmod 755 /tmp/runner-test /tmp/runner-test/agent.test
+          cd /tmp && sudo env "PATH=$PATH" /tmp/runner-test/agent.test -test.v -test.timeout 300s
+
   client:
     runs-on: ubuntu-latest
     timeout-minutes: 15
