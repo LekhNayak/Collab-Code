@@ -20,6 +20,7 @@ import {
     claimNextSubmission, judgeActivity, pumpJudge, recoverStaleSubmissions, startJudge, stopJudge,
 } from '../src/services/contest/judge';
 import { createLiveContest, createSubmission, createUser, sleep, waitFor } from './helpers';
+import { subscribe as hubSubscribe, unsubscribe as hubUnsubscribe } from '../src/events/hub';
 
 const ok = (stdout: string) => ({ kind: 'ok', stdout, stderr: '', timeMs: 5, timeExact: true });
 
@@ -104,6 +105,10 @@ describe('judging', () => {
             ],
         });
         fakeRun.impl = async req => ok(req.stdin);
+        // The submitter's page hears about every step instead of asking once a second
+        const heard: string[] = [];
+        const listener = { deliver: (_topic: string, data: any) => heard.push(data.status) };
+        hubSubscribe(`user:${userId}`, listener, 'user');
         const sub = await createSubmission(contest.id, problem.id, userId);
         pumpJudge();
 
@@ -114,6 +119,9 @@ describe('judging', () => {
         expect(done.verdict).toBe('AC');
         expect(done.passed).toBe(2);
         expect(done.score).toBe(100);
+        expect(heard[0]).toBe('RUNNING');
+        expect(heard.at(-1)).toBe('DONE');
+        hubUnsubscribe(`user:${userId}`, listener);
         // after finishing, the judge goes quiet again
         await waitFor(() => judgeActivity().judging === 0 && !judgeActivity().pumping);
     });
