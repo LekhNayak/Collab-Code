@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef, useMemo } from 'react';
+import { useState, useCallback, useEffect, useRef, useMemo, lazy, Suspense } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import type * as Y from 'yjs';
 import { motion } from 'framer-motion';
@@ -32,7 +32,8 @@ import IconTile from './ui/IconTile';
 import ThemeToggle from './ThemeToggle';
 import Button from './ui/Button';
 import EditorTabs, { type TabInfo } from './EditorTabs';
-import CodeEditor, { getLanguageFromFilename } from './Editor';
+import { getLanguageFromFilename } from '../editorLanguages';
+import { createCursorStore } from '../cursorStore';
 import StatusBar from './StatusBar';
 import Terminal from './Terminal';
 import GitPanel from './GitPanel';
@@ -54,6 +55,11 @@ import { getFileTree, readFile, flushWorkspace, initWorkspace, createFile as api
 import '../ide.css';
 
 type SidebarPanel = 'explorer' | 'search' | 'git' | 'users' | 'comments' | 'extensions';
+
+// Monaco is several MB. The room gate, file tree and panels render without it; the editor chunk starts
+// downloading as soon as the IDE mounts (see the prefetch below) and appears when a file is open.
+const loadEditor = () => import('./Editor');
+const CodeEditor = lazy(loadEditor);
 
 // Bottom panel height limits, for dragging, the keyboard and maximize
 const PANEL_MIN = 100;
@@ -118,7 +124,12 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
     const [activeTab, setActiveTab] = useState<string>('');
     const [panelOpen, setPanelOpen] = useState(false);
     const [panelHeight, setPanelHeight] = useState(200);
-    const [cursorPos, setCursorPos] = useState({ line: 1, column: 1 });
+    // Cursor position lives outside React state: only the status bar subscribes to it
+    const cursorStore = useMemo(createCursorStore, []);
+    const handleCursorChange = useCallback((line: number, column: number) => cursorStore.set(line, column), [cursorStore]);
+    useEffect(() => {
+        void loadEditor(); // fetch Monaco in parallel with the room/tree requests
+    }, []);
     const [copied, setCopied] = useState(false);
     const [files, setFiles] = useState<FileNode[]>([]);
     const [loading, setLoading] = useState(true);
@@ -538,7 +549,7 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
         applyThemeFromSession(updatedSession);
     }, [applyThemeFromSession]);
 
-    const refreshTree = useCallback(async () => {
+    const fetchTree = useCallback(async () => {
         try {
             const tree = await getFileTree(workspaceId);
             const mapTree = (nodes: any[]): FileNode[] =>
@@ -554,8 +565,32 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
         }
     }, [workspaceId]);
 
-    // Other people's file changes show up here without a reload, and so does the head count in the status bar
-    useTreeChanges(collab, refreshTree);
+    // One tree request at a time: calls made while one is running share it, plus one more fetch afterwards
+    // (the running one may have started before their change). Awaiting it means the tree includes the change.
+    const treeFetch = useRef<{ running: Promise<void> | null; again: boolean; lastStart: number }>({ running: null, again: false, lastStart: 0 });
+    const refreshTree = useCallback((): Promise<void> => {
+        const state = treeFetch.current;
+        if (state.running) {
+            state.again = true;
+            return state.running;
+        }
+        state.running = (async () => {
+            do {
+                state.again = false;
+                state.lastStart = Date.now();
+                await fetchTree();
+            } while (state.again);
+            state.running = null;
+        })();
+        return state.running;
+    }, [fetchTree]);
+
+    // Other people's file changes show up here without a reload, and so does the head count in the status bar.
+    // Our own changes are announced too; skip those when a fetch started after the announcement (it has them).
+    useTreeChanges(collab, announcedAt => {
+        if (treeFetch.current.lastStart >= announcedAt) return;
+        void refreshTree();
+    });
     const onlineCount = useOnlineCount(collab);
 
     const handleCreateFile = useCallback(async (name: string, isFolder: boolean) => {
@@ -1261,18 +1296,20 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
                     <div className="editor-content">
                         {activeTab ? (
                             <>
-                                <CodeEditor
-                                    path={activeTab}
-                                    language={activeLanguage}
-                                    ytext={activeYText}
-                                    openPaths={tabPaths}
-                                    awareness={collab?.provider.awareness ?? null}
-                                    roomId={collabRoomId}
-                                    readOnly={readOnly}
-                                    examId={resolvedExamId || undefined}
-                                    onCursorChange={(line, col) => setCursorPos({ line, column: col })}
-                                    onAlert={setEditorAlert}
-                                />
+                                <Suspense fallback={<div role="status" style={{ color: 'var(--text-secondary)', padding: 20, fontFamily: 'var(--font-mono)' }}>Loading editor...</div>}>
+                                    <CodeEditor
+                                        path={activeTab}
+                                        language={activeLanguage}
+                                        ytext={activeYText}
+                                        openPaths={tabPaths}
+                                        awareness={collab?.provider.awareness ?? null}
+                                        roomId={collabRoomId}
+                                        readOnly={readOnly}
+                                        examId={resolvedExamId || undefined}
+                                        onCursorChange={handleCursorChange}
+                                        onAlert={setEditorAlert}
+                                    />
+                                </Suspense>
                                 {!activeYText && (
                                     <div className={`editor-status-overlay${openErrors[activeTab] ? ' error' : ''}`}>
                                         {openErrors[activeTab] ?? 'Opening file…'}
@@ -1427,8 +1464,7 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
                 {/* Status Bar */}
                 <StatusBar
                     language={activeLanguage}
-                    line={cursorPos.line}
-                    column={cursorPos.column}
+                    cursor={cursorStore}
                     branch="main"
                     connectedUsers={onlineCount}
                 />
