@@ -5,6 +5,7 @@ import type { ExamLog } from '../api';
 import LiveCodePreview from '../components/LiveCodePreview';
 import { useToast } from '../contexts/toast';
 import { useVisibleInterval } from '../hooks/useVisibleInterval';
+import { useEventTopic } from '../events';
 import {
     ShieldAlert, Terminal, ArrowLeft, Filter, UserPlus, MonitorOff,
     AppWindow, Ban, CheckCircle, UserX, Users, RefreshCw, ChevronDown
@@ -134,8 +135,12 @@ export default function AdminMonitor() {
     useEffect(() => {
         fetchData();
     }, [examId]);
-    // Refresh every 10 seconds while the page is visible
-    useVisibleInterval(() => fetchData(), 10000);
+    // The server says when a student joins, runs code, switches tabs or is blocked, and we reload then.
+    // Without the events connection, refresh every 10 seconds as before.
+    const live = useEventTopic(examId ? `exam:${examId}` : null, msg => {
+        if (msg?.type === 'changed') fetchData();
+    }, () => fetchData());
+    useVisibleInterval(() => fetchData(), 10000, !live);
 
     const fetchData = async (showLoader = false) => {
         if (showLoader) setRefreshing(true);

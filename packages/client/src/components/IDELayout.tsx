@@ -34,6 +34,7 @@ import Button from './ui/Button';
 import EditorTabs, { type TabInfo } from './EditorTabs';
 import { getLanguageFromFilename } from '../editorLanguages';
 import { createCursorStore } from '../cursorStore';
+import { useEventTopic } from '../events';
 import StatusBar from './StatusBar';
 import Terminal from './Terminal';
 import GitPanel from './GitPanel';
@@ -73,6 +74,8 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
     const isExamMode = manualExamMode || (roomId && roomId.startsWith('EX-'));
     const [roomBlocked, setRoomBlocked] = useState(false);
     const [roomBlockReason, setRoomBlockReason] = useState('');
+    const roomBlockedRef = useRef(roomBlocked);
+    useEffect(() => { roomBlockedRef.current = roomBlocked; }, [roomBlocked]);
     const [editorAlert, setEditorAlert] = useState<string | null>(null);
 
     // User ID from the JWT, for per-student workspace isolation
@@ -215,6 +218,20 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
         const interval = setInterval(updateTimer, 1000);
         return () => clearInterval(interval);
     }, [examData]);
+
+    // An admin's block, unblock or removal reaches the student right away (before, only on their next tab
+    // switch or reload). Unblocking reloads the page: the exam starts again on a fresh connection.
+    useEventTopic(isExamMode && resolvedExamId ? 'user' : null, data => {
+        if (data?.type !== 'exam-status' || data.examId !== resolvedExamId) return;
+        if (data.blocked) {
+            setRoomBlocked(true);
+            setRoomBlockReason(data.removed
+                ? 'You have been removed from this exam.'
+                : data.reason || 'You are blocked from this exam.');
+        } else if (roomBlockedRef.current) {
+            window.location.reload();
+        }
+    });
 
     // Exit fullscreen whenever the student is kicked/blocked or leaves exam
     useEffect(() => {

@@ -1,6 +1,7 @@
 import ThemeToggle from '../components/ThemeToggle';
 import { useCallback, useEffect, useState } from 'react';
 import { useVisibleInterval } from '../hooks/useVisibleInterval';
+import { useEventTopic } from '../events';
 import { useNavigate, useParams } from 'react-router-dom';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
@@ -90,8 +91,13 @@ export default function ContestMonitor() {
     useEffect(() => {
         load();
     }, [load]);
-    // Refresh every 5 seconds while the page is visible
-    useVisibleInterval(load, 5000);
+    // The server says when submissions, participants, events or standings change, and we reload then. A slow
+    // refresh stays for what changes without a notification (the code runner's queue length); without the
+    // events connection, refresh every 5 seconds as before.
+    const live = useEventTopic(id ? `contest-admin:${id}` : null, msg => {
+        if (msg?.type === 'changed') void load();
+    }, () => void load());
+    useVisibleInterval(load, live ? 30_000 : 5000);
 
     const act = async (action: () => Promise<unknown>, success?: string, detail?: string) => {
         setBusy(true);
