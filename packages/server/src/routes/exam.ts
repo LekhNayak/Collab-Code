@@ -5,12 +5,25 @@ import { executeDirectly } from '../services/executionService';
 import { examEventLimiter, executionLimiter } from '../middleware/rateLimiter';
 import { clientGone } from './execution';
 import { closeSockets, examKey, setReadOnly } from '../socket/registry';
+import { examChanged, notifyUser } from '../events/notify';
 import crypto from 'crypto';
 
 const router = Router();
 
 // A student is blocked automatically on this many tab switches
 const MAX_TAB_SWITCHES = 3;
+
+// Every successful change under /exam/:id (a join, a run, an alert, a tab switch, a block...) adds a log entry
+// or changes a session: tell that exam's monitor to reload, instead of it asking every 10 seconds
+router.use('/:id', (req: Request, res: Response, next) => {
+    if (req.method !== 'GET') {
+        const examId = req.params.id;
+        res.on('finish', () => {
+            if (res.statusCode < 400) examChanged(examId);
+        });
+    }
+    next();
+});
 
 // ══════════════════════════════════════════════════════
 // STATIC / LITERAL routes MUST come BEFORE /:id routes
@@ -356,7 +369,10 @@ router.post('/:id/tab-switch', examEventLimiter, async (req: Request, res: Respo
                 )
                 RETURNING s.*`,
         ]);
-        if (sessions[0]?.isBlocked) setReadOnly(examKey(examId, userId), true);
+        if (sessions[0]?.isBlocked) {
+            setReadOnly(examKey(examId, userId), true);
+            notifyUser(userId, { type: 'exam-status', examId, blocked: true, removed: false, reason: sessions[0].blockedReason });
+        }
         res.status(201).json({ log, session: sessions[0] ?? null });
     } catch (err: any) {
         res.status(500).json({ error: 'Failed to save tab-switch log', details: err.message });
@@ -415,6 +431,7 @@ router.post('/:id/block', requireRole('ADMIN'), async (req: Request, res: Respon
             }
         });
         setReadOnly(examKey(req.params.id, userId), true);
+        notifyUser(userId, { type: 'exam-status', examId: req.params.id, blocked: true, removed: false, reason: updated.blockedReason });
         res.status(200).json(updated);
     } catch (err: any) {
         res.status(500).json({ error: 'Failed to block student', details: err.message });
@@ -441,6 +458,7 @@ router.post('/:id/unblock', requireRole('ADMIN'), async (req: Request, res: Resp
             }
         });
         setReadOnly(examKey(req.params.id, userId), false);
+        notifyUser(userId, { type: 'exam-status', examId: req.params.id, blocked: false, removed: false });
         res.status(200).json(updated);
     } catch (err: any) {
         res.status(500).json({ error: 'Failed to unblock student', details: err.message });
@@ -476,6 +494,7 @@ router.post('/:id/remove-student', requireRole('ADMIN'), async (req: Request, re
             }
         });
         closeSockets(examKey(req.params.id, userId), 4003, 'removed');
+        notifyUser(userId, { type: 'exam-status', examId: req.params.id, blocked: true, removed: true, reason: updated.blockedReason });
 
         res.status(200).json(updated);
     } catch (err: any) {

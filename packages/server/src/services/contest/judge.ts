@@ -16,6 +16,7 @@ import { runForJudge, judgeBackend, type JudgeRun } from '../executionService';
 import { clip, clipTable, outputsMatch, overallVerdict, parseSqlTable, resultsMatch, scoreFor, type SqlTable } from './verdict';
 import { runSql, type SqlRun } from './sqlRunner';
 import { invalidateLeaderboard } from './leaderboard';
+import { contestAdminChanged, notifyUser } from '../../events/notify';
 
 const CONCURRENCY = Number(process.env.JUDGE_CONCURRENCY) || (judgeBackend === 'piston' ? 4 : 2);
 // After a TLE the remaining tests are skipped (counted as failed). On by default on Wandbox, where every
@@ -252,10 +253,18 @@ async function judgeClaimed(id: string, claimedAt: Date, signal: AbortSignal) {
     const { problem } = submission;
     const tests = problem.tests;
 
+    // The submitter's page and the organizer's monitor reload the submission when it moves
+    const announce = (status: string) => {
+        notifyUser(submission.userId, { type: 'submission', contestId: submission.contestId, id, status });
+        contestAdminChanged(submission.contestId, 'submissions');
+    };
+    announce('RUNNING');
+
     // Only write while we still own the claim (a rejudge or stale recovery may have taken it back)
     const save = async (data: Prisma.SubmissionUpdateManyMutationInput) => {
         if (signal.aborted) return false;
         const result = await prisma.submission.updateMany({ where: { id, status: 'RUNNING', startedAt: claimedAt }, data });
+        if (result.count === 1) announce(typeof data.status === 'string' ? data.status : 'RUNNING');
         return result.count === 1;
     };
 
