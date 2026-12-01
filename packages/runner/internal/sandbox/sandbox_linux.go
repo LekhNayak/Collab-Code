@@ -47,12 +47,18 @@ func (s *Sandbox) command(spec Spec) *exec.Cmd {
 	if s.Mode == Isolated && s.cgroups == nil {
 		nproc = l.Processes // with a cgroup, pids.max does this
 	}
-	args := []string{HelperArg, strconv.Itoa(cpuSeconds), strconv.FormatInt(data, 10), strconv.FormatInt(l.FileBytes, 10), strconv.Itoa(nproc), "--"}
+	uid := -1 // plain mode: stay who we are
+	if s.Mode == Isolated {
+		uid = spec.UID
+	}
+	args := []string{HelperArg, strconv.Itoa(uid), strconv.Itoa(cpuSeconds), strconv.FormatInt(data, 10), strconv.FormatInt(l.FileBytes, 10), strconv.Itoa(nproc), "--"}
 	cmd := exec.Command(s.self, append(args, spec.Args...)...)
 	attr := &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	if s.Mode == Isolated {
-		attr.Cloneflags = syscall.CLONE_NEWNET | syscall.CLONE_NEWPID | syscall.CLONE_NEWIPC | syscall.CLONE_NEWUTS
-		attr.Credential = &syscall.Credential{Uid: uint32(spec.UID), Gid: uint32(spec.UID), Groups: []uint32{}}
+		// A mount namespace too, so the helper can mount a /proc of the new PID namespace: the program sees
+		// only its own processes, not the machine's. The helper starts as root for that, then becomes the
+		// job's user before it starts the program.
+		attr.Cloneflags = syscall.CLONE_NEWNET | syscall.CLONE_NEWPID | syscall.CLONE_NEWIPC | syscall.CLONE_NEWUTS | syscall.CLONE_NEWNS
 	} else {
 		attr.Setpgid = true
 	}
@@ -294,15 +300,51 @@ func (cg *runCgroup) finish() (peakKB int64, oom bool) {
 
 // ── Inside the sandbox ──
 
-// Helper runs inside the sandbox, as the job's user. Arguments: cpuSeconds dataBytes fileBytes processes -- program...
+// Helper runs inside the sandbox. Arguments: uid (-1: plain mode) cpuSeconds dataBytes fileBytes processes -- program...
 // As PID 1 (isolated mode) it starts the program as its child; otherwise it becomes the program.
 func Helper(args []string) {
+	if len(args) < 1 {
+		fmt.Fprintln(os.Stderr, "runner: bad helper arguments")
+		os.Exit(127)
+	}
+	uid, err := strconv.Atoi(args[0])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "runner: bad user %q\n", args[0])
+		os.Exit(127)
+	}
+	args = args[1:]
 	if os.Getpid() != 1 {
 		child(args)
 		return
 	}
 	syscall.CloseOnExec(3) // the status pipe stays with the helper
 	status := os.NewFile(3, "status")
+	fail := func(what string, err error) {
+		fmt.Fprintf(os.Stderr, "runner: %s: %v\n", what, err)
+		fmt.Fprintf(status, "127 0\n")
+		os.Exit(127)
+	}
+	if uid >= 0 {
+		// Still root, in fresh namespaces: a /proc that shows only this PID namespace (mounts stay inside
+		// this mount namespace), then become the job's user for good
+		if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
+			fail("make mounts private", err)
+		}
+		if err := unix.Mount("proc", "/proc", "proc", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, ""); err != nil {
+			fail("mount /proc", err)
+		}
+		if err := syscall.Setgroups([]int{}); err != nil {
+			fail("drop groups", err)
+		}
+		if err := syscall.Setgid(uid); err != nil {
+			fail("setgid", err)
+		}
+		if err := syscall.Setuid(uid); err != nil {
+			fail("setuid", err)
+		}
+		// Changing user cleared the parent-death signal: the sandbox still ends if the runner dies
+		_ = unix.Prctl(unix.PR_SET_PDEATHSIG, uintptr(syscall.SIGKILL), 0, 0, 0)
+	}
 	pid, err := syscall.ForkExec("/proc/self/exe", append([]string{"runner", ChildArg}, args...), &syscall.ProcAttr{
 		Env:   os.Environ(),
 		Files: []uintptr{0, 1, 2},

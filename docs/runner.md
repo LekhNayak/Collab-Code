@@ -72,7 +72,7 @@ Each program runs:
 
 - **As its own user.** Each of the runner's slots has a separate user, and compilers have another. A program can't read the runner's token, other jobs' files or the compiler caches.
 - **Without network.** It gets a new network namespace with nothing in it, not even the host's `localhost`.
-- **In its own process namespace.** It can't see or signal other processes. When it ends, everything it started ends too.
+- **In its own process and mount namespaces**, with its own `/proc`. It can't see or signal any other process on the machine. When it ends, everything it started ends too.
 - **With limits:**
   - CPU time (the problem's time limit)
   - memory, measured as what the program really uses (cgroups v2), or per process where cgroups aren't available
