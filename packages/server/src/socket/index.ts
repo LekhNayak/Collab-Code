@@ -9,6 +9,7 @@ import { isValidWorkspaceId } from '../services/WorkspaceStore';
 import { phaseOf } from '../services/contest/access';
 import { attachControl, attachDocSocket, documentAccess, mayListen } from '../collab/rooms';
 import { armContestEnd, contestKey, examKey, registerDocSocket } from './registry';
+import { attachEvents } from '../events/socket';
 
 const LOG_CONNECTIONS = (process.env.LOG_REQUESTS ?? (process.env.NODE_ENV === 'production' ? 'errors' : 'all')) === 'all';
 
@@ -33,9 +34,15 @@ export const setupWebSocket = (server: Server) => {
     const wss = new WebSocketServer({ noServer: true });
 
     wss.on('connection', (ws: any, req: any, socketConfig: any) => {
-        const { docName, isReadOnly, collab, kind, registryKey } = socketConfig as any;
+        const { docName, isReadOnly, collab, kind, registryKey, events } = socketConfig as any;
         metrics.wsOpened(kind);
         ws.on('close', () => metrics.wsClosed(kind));
+
+        // "This changed" notifications for contest, exam and personal topics (events/socket.ts)
+        if (events) {
+            attachEvents(ws, events);
+            return;
+        }
 
         // The control channel carries room events (who is here, requests, roles, comments), not the document
         if (collab?.control) {
@@ -78,6 +85,16 @@ export const setupWebSocket = (server: Server) => {
             let collab: { roomId: string; userId: string; control?: boolean } | undefined;
             let kind = 'collab';                    // for metrics
             let registryKey: string | undefined;    // exam/contest sockets a block or the contest end can reach
+
+            // The events socket needs only the token; topics are authorized one by one when subscribed.
+            // Checked before everything else: its path (/_/events) isn't a room id.
+            if (mode === 'events') {
+                const events = { id: String(decoded.id), role: decoded.role };
+                wss.handleUpgrade(request, socket, head, ws => {
+                    wss.emit('connection', ws, request, { kind: 'events', events });
+                });
+                return;
+            }
 
             if (mode === 'admin-monitor' || pathRoomId.startsWith('EX-')) {
                 // Exam modes need the real user (role, exam session); collab only needs the token
