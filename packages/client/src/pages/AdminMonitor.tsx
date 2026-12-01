@@ -4,6 +4,7 @@ import { getExamLogs, getExamSessions, blockStudent, unblockStudent, removeStude
 import type { ExamLog } from '../api';
 import LiveCodePreview from '../components/LiveCodePreview';
 import { useToast } from '../contexts/toast';
+import { useVisibleInterval } from '../hooks/useVisibleInterval';
 import {
     ShieldAlert, Terminal, ArrowLeft, Filter, UserPlus, MonitorOff,
     AppWindow, Ban, CheckCircle, UserX, Users, RefreshCw, ChevronDown
@@ -132,9 +133,9 @@ export default function AdminMonitor() {
 
     useEffect(() => {
         fetchData();
-        const interval = setInterval(fetchData, 10000);
-        return () => clearInterval(interval);
     }, [examId]);
+    // Refresh every 10 seconds while the page is visible
+    useVisibleInterval(() => fetchData(), 10000);
 
     const fetchData = async (showLoader = false) => {
         if (showLoader) setRefreshing(true);

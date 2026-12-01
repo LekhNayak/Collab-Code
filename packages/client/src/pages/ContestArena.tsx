@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useVisibleInterval } from '../hooks/useVisibleInterval';
 import { useNavigate, useParams } from 'react-router-dom';
 import type * as Y from 'yjs';
 import {
@@ -45,12 +46,11 @@ export default function ContestArena() {
         }
     }, [code]);
 
-    // Contest state (phase, end time, our status) refreshes every 15 seconds
+    // Contest state (phase, end time, our status) refreshes every 15 seconds while the page is visible
     useEffect(() => {
         load();
-        const timer = setInterval(load, 15_000);
-        return () => clearInterval(timer);
     }, [load]);
+    useVisibleInterval(load, 15_000);
 
     // Reload right when the contest starts or ends; the small random delay spreads out the load
     useEffect(() => {
@@ -336,13 +336,13 @@ function Arena({ info, offsetMs, onReload }: { info: ResolveResponse; offsetMs: 
     }, [activeSubmissionId, contest.id, refreshSubmissions]);
 
     // Leaderboard drawer: refresh while open
+    const fetchBoard = useCallback(() => {
+        contestApi.leaderboard(contest.id).then(setBoard).catch(() => {});
+    }, [contest.id]);
     useEffect(() => {
-        if (!showBoard) return;
-        const fetchBoard = () => contestApi.leaderboard(contest.id).then(setBoard).catch(() => {});
-        fetchBoard();
-        const timer = setInterval(fetchBoard, 15_000);
-        return () => clearInterval(timer);
-    }, [showBoard, contest.id]);
+        if (showBoard) fetchBoard();
+    }, [showBoard, fetchBoard]);
+    useVisibleInterval(fetchBoard, 15_000, showBoard);
 
     // Proctoring (organizer-enabled), only for participants while the contest is live
     const proctoring = useProctoring({

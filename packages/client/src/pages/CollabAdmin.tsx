@@ -3,6 +3,7 @@ import { useParams, useNavigate } from 'react-router-dom';
 import { Users, RefreshCw, Clock, Code2, Puzzle, Circle } from 'lucide-react';
 import { motion } from 'framer-motion';
 import { getSessions, type SessionInfo } from '../api';
+import { useVisibleInterval } from '../hooks/useVisibleInterval';
 import PageShell from '../components/ui/PageShell';
 import Button from '../components/ui/Button';
 import Badge from '../components/ui/Badge';
@@ -23,10 +24,9 @@ export default function CollabAdmin() {
     const fetchSessions = useCallback(async (showRefresh = false) => {
         if (showRefresh) setRefreshing(true);
         try {
-            const all = await getSessions();
-            // Filter to this specific room
-            const forRoom = all.filter(s => s.roomId === roomId);
-            setSessions(forRoom);
+            // Only this room's sessions, filtered by the server instead of downloading every session
+            const forRoom = await getSessions(undefined, roomId);
+            setSessions(forRoom.filter(s => s.roomId === roomId));
             setLastUpdated(new Date());
         } catch (err) {
             console.error('Failed to fetch sessions:', err);
@@ -38,10 +38,9 @@ export default function CollabAdmin() {
 
     useEffect(() => {
         fetchSessions();
-        // Poll every 5 seconds
-        const interval = setInterval(() => fetchSessions(), 5000);
-        return () => clearInterval(interval);
     }, [fetchSessions]);
+    // Poll every 5 seconds while the page is visible
+    useVisibleInterval(() => fetchSessions(), 5000);
 
     const formatDate = (iso: string) => {
         const d = new Date(iso);

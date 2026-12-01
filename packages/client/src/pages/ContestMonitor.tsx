@@ -1,5 +1,6 @@
 import ThemeToggle from '../components/ThemeToggle';
 import { useCallback, useEffect, useState } from 'react';
+import { useVisibleInterval } from '../hooks/useVisibleInterval';
 import { useNavigate, useParams } from 'react-router-dom';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
@@ -88,9 +89,9 @@ export default function ContestMonitor() {
 
     useEffect(() => {
         load();
-        const timer = setInterval(load, 5000);
-        return () => clearInterval(timer);
     }, [load]);
+    // Refresh every 5 seconds while the page is visible
+    useVisibleInterval(load, 5000);
 
     const act = async (action: () => Promise<unknown>, success?: string, detail?: string) => {
         setBusy(true);
