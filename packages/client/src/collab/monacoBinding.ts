@@ -29,6 +29,10 @@ export interface MonacoBindingOptions {
     shareSelection?: boolean;
 }
 
+// Each published cursor is a message the server relays to everyone in the room. While typing, the cursor
+// moves on every keystroke; send at most one per this interval (first one right away, the last one at the end).
+const SELECTION_THROTTLE_MS = 80;
+
 export class MonacoBinding {
     private readonly monaco: MonacoApi;
     private readonly doc: Y.Doc;
@@ -43,6 +47,8 @@ export class MonacoBinding {
     private applyingLocal = false;
     private destroyed = false;
     private readonly disposables: Monaco.IDisposable[] = [];
+    private publishTimer: ReturnType<typeof setTimeout> | null = null;
+    private lastPublished = 0;
 
     constructor(
         monaco: MonacoApi,
@@ -86,7 +92,7 @@ export class MonacoBinding {
                 }
             }),
             model.onWillDispose(() => this.destroy()),
-            editor.onDidChangeCursorSelection(() => this.publishSelection()),
+            editor.onDidChangeCursorSelection(() => this.schedulePublish()),
         );
         awareness?.on('change', this.rerender);
     }
@@ -175,10 +181,23 @@ export class MonacoBinding {
         this.decorations = this.editor.deltaDecorations(this.decorations, next);
     };
 
+    private schedulePublish = () => {
+        const wait = SELECTION_THROTTLE_MS - (Date.now() - this.lastPublished);
+        if (wait <= 0) {
+            this.publishSelection();
+        } else if (!this.publishTimer) {
+            this.publishTimer = setTimeout(() => {
+                this.publishTimer = null;
+                this.publishSelection();
+            }, wait);
+        }
+    };
+
     publishSelection = () => {
         if (this.destroyed || !this.awareness || !this.shareSelection || !this.isActive) return;
         const sel = this.editor.getSelection();
         if (!sel) return;
+        this.lastPublished = Date.now();
         let anchor = this.model.getOffsetAt(sel.getStartPosition());
         let head = this.model.getOffsetAt(sel.getEndPosition());
         if (sel.getDirection() === this.monaco.SelectionDirection.RTL) [anchor, head] = [head, anchor];
@@ -191,6 +210,7 @@ export class MonacoBinding {
     destroy() {
         if (this.destroyed) return;
         this.destroyed = true;
+        if (this.publishTimer) clearTimeout(this.publishTimer);
         this.disposables.forEach(d => d.dispose());
         this.ytext.unobserve(this.ytextObserver);
         this.doc.off('beforeAllTransactions', this.beforeTransaction);

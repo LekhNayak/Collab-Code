@@ -28,6 +28,15 @@ const CURSOR_COLORS = [
 const CONNECT_TIMEOUT_MS = 60000;
 const OPEN_TIMEOUT_MS = 15000;
 
+// The server closes with a 4xxx code when this person may no longer use the document (removed from the room,
+// the exam or the contest). y-websocket would otherwise reconnect forever, each attempt costing the server an
+// access check. Stopping here leaves the rest of the UI to explain what happened.
+export function stopOnRefusal(provider: WebsocketProvider) {
+    provider.on('connection-close', (event: CloseEvent | null) => {
+        if (event && event.code >= 4000 && event.code < 5000) provider.disconnect();
+    });
+}
+
 export function useCollabWorkspace(
     roomId: string | undefined,
     user: { name: string; id: string | null },
@@ -44,6 +53,7 @@ export function useCollabWorkspace(
             // Same-browser tabs would otherwise sync directly, mixing up e.g. two students' exam docs
             disableBc: true,
         });
+        stopOnRefusal(provider);
         provider.awareness.setLocalStateField('user', {
             name: user.name,
             id: user.id,
@@ -151,7 +161,8 @@ export function useOnlineCount(ws: CollabWorkspace | null): number {
 // Calls `onChange` whenever anyone (including this client) adds, removes, moves or uploads files, as announced by the
 // server through `meta.treeRev`. The first value that arrives on connect is a change too: it covers anything that
 // happened between loading the tree over HTTP and the live connection coming up.
-export function useTreeChanges(ws: CollabWorkspace | null, onChange: () => void): void {
+// `announcedAt` is when the first announcement of the burst arrived: a tree fetched after that includes the change.
+export function useTreeChanges(ws: CollabWorkspace | null, onChange: (announcedAt: number) => void): void {
     const latest = useRef(onChange);
     useEffect(() => {
         latest.current = onChange;
@@ -161,12 +172,14 @@ export function useTreeChanges(ws: CollabWorkspace | null, onChange: () => void)
         if (!ws) return;
         const meta = ws.doc.getMap<number>('meta');
         let timer: ReturnType<typeof setTimeout> | null = null;
+        let firstAt = 0;
         const observer = () => {
             // Bursts (an upload, a pull) arrive as several bumps; refetch once
+            if (!timer) firstAt = Date.now();
             if (timer) clearTimeout(timer);
             timer = setTimeout(() => {
                 timer = null;
-                latest.current();
+                latest.current(firstAt);
             }, 200);
         };
         meta.observe(observer);
@@ -180,7 +193,10 @@ export function useTreeChanges(ws: CollabWorkspace | null, onChange: () => void)
 const sameSet = (a: Set<string>, b: Set<string>) => a.size === b.size && [...a].every(x => b.has(x));
 const NONE: Set<string> = new Set();
 
-// Paths (among `paths`) whose current text differs from what the server last saved
+// Paths (among `paths`) whose current text differs from what the server last saved.
+//
+// Only files that actually changed are looked at again, and each text's hash is kept until that text changes:
+// someone typing in one file no longer makes every client re-hash every open tab several times a second.
 export function useDirtyPaths(ws: CollabWorkspace | null, paths: string[]): Set<string> {
     const [dirty, setDirty] = useState<Set<string>>(() => new Set());
     const key = paths.join('\n');
@@ -188,38 +204,65 @@ export function useDirtyPaths(ws: CollabWorkspace | null, paths: string[]): Set<
     useEffect(() => {
         if (!ws) return;
         const open = new Set(key ? key.split('\n') : []);
+        const hashes = new Map<string, string>(); // path -> hash of its current text
+        const stale = new Set<string>(open);        // paths to look at in the next pass
+        const isDirty = new Set<string>();
         let timer: ReturnType<typeof setTimeout> | null = null;
 
         const recompute = () => {
             timer = null;
-            const next = new Set<string>();
-            open.forEach(p => {
+            stale.forEach(p => {
                 const text = ws.files.get(p);
                 const meta = ws.saved.get(p);
-                if (text && meta && cyrb53(text.toString()) !== meta.h) next.add(p);
+                let h = hashes.get(p);
+                if (text && h === undefined) {
+                    h = cyrb53(text.toString());
+                    hashes.set(p, h);
+                }
+                if (text && meta && h !== meta.h) isDirty.add(p);
+                else isDirty.delete(p);
             });
+            stale.clear();
+            const next = new Set(isDirty);
             setDirty(prev => (sameSet(prev, next) ? prev : next));
         };
         const schedule = () => {
             if (!timer) timer = setTimeout(recompute, 150);
         };
+        const touch = (p: unknown, textChanged: boolean) => {
+            if (typeof p !== 'string' || !open.has(p)) return false;
+            if (textChanged) hashes.delete(p);
+            stale.add(p);
+            return true;
+        };
         const onFilesChange: Parameters<typeof ws.files.observeDeep>[0] = (events, tr) => {
-            // Show the dot right away on our own typing; the hash check confirms it shortly after
-            if (tr.local) {
-                const edited = events.map(e => e.path[0]).filter((p): p is string => typeof p === 'string' && open.has(p));
-                if (edited.length > 0) {
-                    setDirty(prev => (edited.every(p => prev.has(p)) ? prev : new Set([...prev, ...edited])));
+            const edited: string[] = [];
+            for (const e of events) {
+                if (e.target === ws.files) {
+                    // a file was added to or removed from the doc
+                    e.changes.keys.forEach((_, p) => touch(p, true));
+                } else if (touch(e.path[0], true)) {
+                    edited.push(e.path[0] as string);
                 }
+            }
+            // Show the dot right away on our own typing; the hash check confirms it shortly after
+            if (tr.local && edited.length > 0) {
+                setDirty(prev => (edited.every(p => prev.has(p)) ? prev : new Set([...prev, ...edited])));
             }
             schedule();
         };
+        const onSavedChange = (e: Y.YMapEvent<SavedMeta>) => {
+            let any = false;
+            e.keysChanged.forEach(p => { any = touch(p, false) || any; });
+            if (any) schedule();
+        };
 
         ws.files.observeDeep(onFilesChange);
-        ws.saved.observe(schedule);
+        ws.saved.observe(onSavedChange);
         recompute();
         return () => {
             ws.files.unobserveDeep(onFilesChange);
-            ws.saved.unobserve(schedule);
+            ws.saved.unobserve(onSavedChange);
             if (timer) clearTimeout(timer);
         };
     }, [ws, key]);
