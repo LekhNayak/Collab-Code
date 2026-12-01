@@ -26,8 +26,9 @@ const DOC_PREFIX = 'ws-';
 const FLUSH_WAIT_MS = 1000;
 const FLUSH_MAX_WAIT_MS = 5000;
 const RETRY_MAX_MS = 30000;
-// Larger files can't be opened in the editor
-export const EDIT_MAX_BYTES = 5 * 1024 * 1024;
+// Larger files can't be opened in the editor. The same limit as what the database keeps: a file you can edit
+// must survive a restart (before, 2-5 MB files could be edited but their changes were lost on restart).
+export const EDIT_MAX_BYTES = store.MAX_FILE_BYTES;
 
 export const docNameFor = (ws: string) => DOC_PREFIX + ws;
 const workspaceOf = (docName: string) => (docName.startsWith(DOC_PREFIX) ? docName.slice(DOC_PREFIX.length) : null);
@@ -251,7 +252,9 @@ export function openFile(ws: string, filePath: string): OpenResult {
     if (!fs.existsSync(abs)) return { ok: false, status: 404, error: `File not found: ${p}` };
     const stat = fs.statSync(abs);
     if (!stat.isFile()) return { ok: false, status: 400, error: `Not a file: ${p}` };
-    if (stat.size > EDIT_MAX_BYTES) return { ok: false, status: 413, error: 'File is too large to open in the editor (over 5 MB)' };
+    if (stat.size > EDIT_MAX_BYTES) {
+        return { ok: false, status: 413, error: `File is too large to open in the editor (over ${Math.round(EDIT_MAX_BYTES / 1024 / 1024)} MB)` };
+    }
     const str = decodeText(fs.readFileSync(abs));
     if (str === null) return { ok: false, status: 415, error: 'Binary or non-UTF-8 file — it can\'t be edited here' };
 

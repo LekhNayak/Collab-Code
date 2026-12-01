@@ -1,39 +1,43 @@
 import { Request, Response, NextFunction } from 'express';
-import jwt from 'jsonwebtoken';
+import { verifyToken } from '../config/jwt';
 
-// Use Express request extended by passport definitions
+// The token comes from the Authorization header, or ?token= (WebSocket-style and download links)
+export function tokenFrom(req: Request): string {
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith('Bearer ')) return authHeader.split(' ')[1];
+    return typeof req.query.token === 'string' ? req.query.token : '';
+}
+
+// Verifies the token once per request, before rate limiting, so the limiter can key by user and
+// requireAuth doesn't verify it a second time. Never rejects: requireAuth decides.
+export const attachUser = (req: Request, _res: Response, next: NextFunction) => {
+    const token = tokenFrom(req);
+    if (token) {
+        try {
+            (req as any).user = verifyToken(token);
+        } catch (error: any) {
+            (req as any).authError = error.message;
+        }
+    }
+    (req as any).authChecked = true;
+    next();
+};
 
 export const requireAuth = (req: Request, res: Response, next: NextFunction) => {
-    // 1. Check for token in Authorization header
-    const authHeader = req.headers.authorization;
-    let token = '';
-
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-        token = authHeader.split(' ')[1];
-    } else if (req.query.token) {
-        // Fallback for websocket / alternative auth
-        token = req.query.token as string;
+    if (!(req as any).authChecked) {
+        // Mounted somewhere attachUser didn't run: verify here
+        return attachUser(req, res, () => requireAuth(req, res, next));
     }
+    if ((req as any).user) return next();
 
-    if (!token) {
+    const authError: string | undefined = (req as any).authError;
+    if (!authError) {
         return res.status(401).json({ error: 'Authentication required. No token provided.' });
     }
-
-    try {
-        // 2. Verify token
-        const secret = process.env.JWT_SECRET || 'secret';
-        const decoded = jwt.verify(token, secret);
-
-        // 3. Attach user to request
-        (req as any).user = decoded;
-        next();
-    } catch (error: any) {
-        console.error('Auth verification failed:', error.message);
-        return res.status(401).json({
-            error: 'Invalid or expired token.',
-            details: error.message
-        });
-    }
+    return res.status(401).json({
+        error: 'Invalid or expired token.',
+        details: authError,
+    });
 };
 
 export const requireRole = (requiredRole: 'ADMIN' | 'STUDENT') => {

@@ -14,7 +14,39 @@ The client is deployed on **Vercel**, the server on **Render**, and the database
    - `FRONTEND_URL`: your Vercel URL, such as `https://your-app.vercel.app`. Separate several with commas to allow preview deployments.
    - `PISTON_URL`: leave empty to use Wandbox
 
-Render generates `JWT_SECRET`. The service redeploys only when `packages/server`, `packages/shared`, the `Dockerfile`, `start.sh` or `package-lock.json` changes.
+Render generates `JWT_SECRET` and `METRICS_TOKEN`.
+
+### Migrations, then deploy
+
+Render's free plan has no pre-deploy step, so the GitHub Action [`deploy-server.yml`](../.github/workflows/deploy-server.yml) applies database migrations first and then asks Render to deploy. `render.yaml` sets `autoDeploy: false` so Render doesn't deploy before the migrations are in. The Action runs when `packages/server`, `packages/shared`, the `Dockerfile`, `start.sh` or `package-lock.json` changes on `main`, or by hand from the Actions tab.
+
+One-time setup:
+
+1. In Render, open the service's **Settings → Deploy Hook** and copy the URL.
+2. In GitHub, add two repository secrets (**Settings → Secrets and variables → Actions**):
+   - `DATABASE_URL`: the Neon connection string (the direct one, not the `-pooler` host)
+   - `RENDER_DEPLOY_HOOK_URL`: the deploy hook from step 1
+3. **Only for a database created before migrations existed** (with `prisma db push`), mark the first migration as already applied, once:
+
+   ```bash
+   cd packages/server
+   DATABASE_URL="<the Neon URL>" npx prisma migrate resolve --applied 0_init
+   ```
+
+   Without this the Action fails safely at the migration step, since the tables already exist; nothing is deployed.
+
+### Keeping the server awake
+
+The free plan puts the server to sleep after 15 idle minutes, and waking it takes about a minute. A free uptime monitor (for example [UptimeRobot](https://uptimerobot.com) or [cron-job.org](https://cron-job.org)) requesting `https://<your-api>/healthz` every 10 minutes keeps it awake:
+
+- `/healthz` doesn't touch the database, and an idle server makes no database queries, so Neon still suspends between users and its monthly compute is only spent while people use the app.
+- One service awake all month uses about 744 of the workspace's 750 free instance hours, which leaves none for another free service in the same Render workspace.
+
+> Only add the monitor once this version is deployed. Older versions queried the database every 10 seconds; kept awake all month, they would use more compute than Neon's free plan allows.
+
+### Measuring
+
+`GET /internal/metrics` with `Authorization: Bearer <METRICS_TOKEN>` returns memory use, event-loop delay, database queries in the last minute, open WebSockets by kind and code runs by backend. It's read from memory, so checking it doesn't wake the database.
 
 ## Client on Vercel
 
@@ -34,6 +66,6 @@ Render's free plan wipes the disk under `DATA_DIR` whenever the API restarts or 
 | Users, rooms, exams, contests, submissions | Always in Postgres |
 | Submissions being judged | Judged again |
 | Git history (`.git`) | Lost. The repository keeps its files but has no commits. |
-| Files over 2 MB, or beyond 20 MB or 2,000 files per workspace | Lost, they aren't copied to Postgres |
+| Files beyond 20 MB or 2,000 files per workspace | Lost, they aren't copied to Postgres. (Files over 2 MB can't be opened in the editor or copied to Postgres.) |
 
 To keep git history, use a paid plan and uncomment the `disk` block in `render.yaml`.

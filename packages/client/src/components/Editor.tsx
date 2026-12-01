@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import Editor, { type OnMount } from '@monaco-editor/react';
 import type * as Monaco from 'monaco-editor';
 import type * as Y from 'yjs';
@@ -22,41 +22,6 @@ interface CodeEditorProps {
     onAlert?: (message: string) => void;
 }
 
-const languageMap: Record<string, string> = {
-    js: 'javascript',
-    jsx: 'javascript',
-    ts: 'typescript',
-    tsx: 'typescript',
-    py: 'python',
-    html: 'html',
-    css: 'css',
-    scss: 'scss',
-    json: 'json',
-    md: 'markdown',
-    sql: 'sql',
-    yaml: 'yaml',
-    yml: 'yaml',
-    sh: 'shell',
-    bash: 'shell',
-    java: 'java',
-    c: 'c',
-    h: 'c',
-    cpp: 'cpp',
-    cc: 'cpp',
-    cxx: 'cpp',
-    hpp: 'cpp',
-    go: 'go',
-    rs: 'rust',
-    env: 'plaintext',
-    gitignore: 'plaintext',
-    prisma: 'plaintext',
-};
-
-export function getLanguageFromFilename(filename: string): string {
-    const ext = filename.split('.').pop()?.toLowerCase() || '';
-    return languageMap[ext] || languageMap[filename.toLowerCase()] || 'plaintext';
-}
-
 interface OpenModel {
     ytext: Y.Text;
     model: Monaco.editor.ITextModel;
@@ -66,7 +31,7 @@ interface OpenModel {
 // A single Monaco instance for the whole IDE. Each open tab gets its own model bound to its
 // shared text, so switching tabs is just editor.setModel() — no remount, no reconnect — and
 // background tabs keep receiving collaborators' edits.
-export default function CodeEditor({
+function CodeEditor({
     path,
     language,
     ytext,
@@ -142,8 +107,19 @@ export default function CodeEditor({
         if (!awareness) return;
         const styleEl = document.createElement('style');
         document.head.appendChild(styleEl);
+        let shown = '';
 
+        // Awareness changes on every remote cursor move; the CSS only depends on who is here and their
+        // name and color, so rebuild it only when that changes
         const updateCursorLabels = () => {
+            const people: string[] = [];
+            awareness.getStates().forEach((state, clientId) => {
+                if (clientId !== awareness.clientID && state.user) people.push(`${clientId}:${state.user.name}:${state.user.color}`);
+            });
+            const signature = people.join('|');
+            if (signature === shown) return;
+            shown = signature;
+
             let css = '';
             awareness.getStates().forEach((state, clientId) => {
                 if (clientId === awareness.clientID) return;
@@ -270,6 +246,29 @@ export default function CodeEditor({
     };
 
     const fileName = path ? path.split('/').pop() : '';
+    // The wrapper calls editor.updateOptions() whenever this object changes, so only rebuild it when
+    // something in it does (not on every render)
+    const options = useMemo<Monaco.editor.IStandaloneEditorConstructionOptions>(() => ({
+        fontSize: 14,
+        fontFamily: "'Cascadia Code', 'Fira Code', Consolas, monospace",
+        fontLigatures: true,
+        minimap: { enabled: true },
+        scrollBeyondLastLine: false,
+        wordWrap: 'off',
+        tabSize: 2,
+        renderWhitespace: 'selection',
+        smoothScrolling: true,
+        cursorBlinking: 'smooth',
+        cursorSmoothCaretAnimation: 'on',
+        bracketPairColorization: { enabled: true },
+        padding: { top: 8 },
+        automaticLayout: true,
+        // Never let Monaco rewrite a file's line terminators on open (that would mark it unsaved)
+        unusualLineTerminators: 'off',
+        readOnly,
+        ariaLabel: editorAriaLabel(`${readOnly ? 'Read-only code' : 'Code'} editor${fileName ? `, ${fileName}` : ''}`),
+    }), [readOnly, fileName]);
+
     return (
         <div className="editor-host">
         <Editor
@@ -282,28 +281,11 @@ export default function CodeEditor({
                     Loading editor...
                 </div>
             }
-            options={{
-                fontSize: 14,
-                fontFamily: "'Cascadia Code', 'Fira Code', Consolas, monospace",
-                fontLigatures: true,
-                minimap: { enabled: true },
-                scrollBeyondLastLine: false,
-                wordWrap: 'off',
-                tabSize: 2,
-                renderWhitespace: 'selection',
-                smoothScrolling: true,
-                cursorBlinking: 'smooth',
-                cursorSmoothCaretAnimation: 'on',
-                bracketPairColorization: { enabled: true },
-                padding: { top: 8 },
-                automaticLayout: true,
-                // Never let Monaco rewrite a file's line terminators on open (that would mark it unsaved)
-                unusualLineTerminators: 'off',
-                readOnly,
-                ariaLabel: editorAriaLabel(`${readOnly ? 'Read-only code' : 'Code'} editor${fileName ? `, ${fileName}` : ''}`),
-            }}
+            options={options}
         />
         <EditorKeyboardHint editor={mounted?.editor ?? null} />
         </div>
     );
 }
+
+export default memo(CodeEditor);

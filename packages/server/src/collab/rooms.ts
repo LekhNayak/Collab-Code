@@ -84,8 +84,29 @@ const rankOf = (role: CollabRole | null) => (role ? RANK[role] : -1);
 
 // ── Loading ─────────────────────────────────────────────────────────────────
 
-async function loadRoom(roomId: string): Promise<RoomWithMembers | null> {
-    return prisma.collabRoom.findUnique({ where: { id: roomId }, include: { members: true } });
+// A room and its members are read on every document and control connect and on every /git request, but they
+// change only through the functions in this file, which drop the cached copy right after writing. The TTL only
+// covers a deploy, when the previous instance may still write for a few seconds. Concurrent loads share one query.
+const ROOM_CACHE_TTL_MS = 30_000;
+const ROOM_CACHE_MAX = 2000;
+const roomCache = new Map<string, { at: number; room: Promise<RoomWithMembers | null> }>();
+
+function invalidateRoom(roomId: string) {
+    roomCache.delete(roomId);
+}
+
+function loadRoom(roomId: string): Promise<RoomWithMembers | null> {
+    const hit = roomCache.get(roomId);
+    if (hit && Date.now() - hit.at < ROOM_CACHE_TTL_MS) return hit.room;
+    const room = prisma.collabRoom.findUnique({ where: { id: roomId }, include: { members: true } });
+    const entry = { at: Date.now(), room };
+    roomCache.delete(roomId); // re-insert at the end: the oldest entries are evicted first
+    roomCache.set(roomId, entry);
+    if (roomCache.size > ROOM_CACHE_MAX) roomCache.delete(roomCache.keys().next().value!);
+    room.catch(() => {
+        if (roomCache.get(roomId) === entry) roomCache.delete(roomId); // don't cache a failed query
+    });
+    return room;
 }
 
 async function mustLoad(roomId: string): Promise<RoomWithMembers> {
@@ -188,9 +209,8 @@ function sendToUser(roomId: string, userId: string, message: unknown) {
 }
 
 async function sendToMembers(roomId: string, message: unknown) {
-    const active = new Set(
-        (await prisma.collabMember.findMany({ where: { roomId, status: 'ACTIVE' }, select: { userId: true } })).map(m => m.userId),
-    );
+    const room = await loadRoom(roomId);
+    const active = new Set((room?.members ?? []).filter(m => m.status === 'ACTIVE').map(m => m.userId));
     for (const conn of controls.get(roomId) ?? []) if (active.has(conn.userId)) send(conn.ws, message);
 }
 
@@ -207,10 +227,16 @@ export function attachControl(ws: WebSocket, roomId: string, userId: string) {
         set!.delete(conn);
         if (set!.size === 0) controls.delete(roomId);
         if (isOnline(roomId, userId)) return;
-        offlineSince.set(presenceKey(roomId, userId), Date.now());
+        const key = presenceKey(roomId, userId);
+        const since = Date.now();
+        offlineSince.set(key, since);
         void refresh(roomId); // shows them offline right away
         // ...and again once the grace period is over, in case that hands the room to a co-owner
-        setTimeout(() => void refresh(roomId), OWNER_GRACE_MS + 100).unref();
+        setTimeout(() => {
+            // Past the grace period the timestamp means nothing; forget it so the map doesn't grow forever
+            if (offlineSince.get(key) === since) offlineSince.delete(key);
+            void refresh(roomId);
+        }, OWNER_GRACE_MS + 100).unref();
     });
     ws.on('error', () => {});
 
@@ -253,6 +279,7 @@ export async function createRoom(roomId: string, user: { id: string; name: strin
         },
         include: { members: true },
     });
+    invalidateRoom(roomId); // the check above cached "no such room"
     return buildState(room, user.id);
 }
 
@@ -269,7 +296,9 @@ export async function joinRoom(roomId: string, user: { id: string; name: string 
                 data: { id: roomId, ownerId: user.id, members: { create: { userId: user.id, username: name, role: 'OWNER', status: 'ACTIVE' } } },
                 include: { members: true },
             });
+            invalidateRoom(roomId);
         } catch {
+            invalidateRoom(roomId);
             room = await mustLoad(roomId); // someone else claimed it a moment ago
         }
     }
@@ -288,7 +317,10 @@ export async function joinRoom(roomId: string, user: { id: string; name: string 
     }
 
     const changed = !member || member.status === 'KICKED' || member.username !== name;
-    if (changed) void refresh(roomId);
+    if (changed) {
+        invalidateRoom(roomId);
+        void refresh(roomId);
+    }
     return (await stateFor(roomId, user.id))!;
 }
 
@@ -314,6 +346,7 @@ export async function setDefaultRole(roomId: string, actorId: string, role: Coll
     if (actorRole !== 'OWNER') throw new AccessError(403, 'Only the owner can change the role newcomers get');
     if (!MEMBER_ROLES.includes(role)) throw new AccessError(400, 'Choose read, comment or write');
     await prisma.collabRoom.update({ where: { id: roomId }, data: { defaultRole: role } });
+    invalidateRoom(roomId);
     await refresh(roomId);
 }
 
@@ -336,6 +369,7 @@ export async function setMemberRole(roomId: string, actorId: string, targetId: s
         where: where(roomId, targetId),
         data: { role, coOwnerSince: role === 'CO_OWNER' ? new Date() : null },
     });
+    invalidateRoom(roomId);
     await refresh(roomId);
 }
 
@@ -348,6 +382,7 @@ export async function kickMember(roomId: string, actorId: string, targetId: stri
         throw new AccessError(403, 'You can only remove people below you');
     }
     await prisma.collabMember.update({ where: where(roomId, targetId), data: { status: 'KICKED', coOwnerSince: null } });
+    invalidateRoom(roomId);
     dropConnections(roomId, targetId, { type: 'kicked' });
     await refresh(roomId);
 }
@@ -358,6 +393,7 @@ export async function approveRequest(roomId: string, actorId: string, targetId: 
     if (target.status !== 'PENDING') throw new AccessError(409, 'That request is no longer waiting');
     if (role && !MEMBER_ROLES.includes(role)) throw new AccessError(400, 'Choose read, comment or write');
     await prisma.collabMember.update({ where: where(roomId, targetId), data: { status: 'ACTIVE', role: role ?? room.defaultRole } });
+    invalidateRoom(roomId);
     await refresh(roomId);
 }
 
@@ -367,6 +403,7 @@ export async function approveAll(roomId: string, actorId: string): Promise<numbe
         where: { roomId, status: 'PENDING' },
         data: { status: 'ACTIVE', role: room.defaultRole },
     });
+    invalidateRoom(roomId);
     await refresh(roomId);
     return result.count;
 }
@@ -376,6 +413,7 @@ export async function rejectRequest(roomId: string, actorId: string, targetId: s
     const target = targetOf(room, targetId);
     if (target.status !== 'PENDING') throw new AccessError(409, 'That request is no longer waiting');
     await prisma.collabMember.update({ where: where(roomId, targetId), data: { status: 'KICKED' } });
+    invalidateRoom(roomId);
     sendToUser(roomId, targetId, { type: 'rejected' });
     await refresh(roomId);
 }
@@ -425,12 +463,9 @@ export async function deleteComment(roomId: string, actorId: string, commentId: 
  */
 export async function filesAccessError(roomId: string, userId: string | undefined, needWrite: boolean): Promise<string | null> {
     if (/^(ex|ct)-/i.test(roomId)) return null; // exam and contest workspaces have their own rules
-    const room = await prisma.collabRoom.findUnique({
-        where: { id: roomId },
-        include: { members: { where: { userId: userId ?? '' } } },
-    });
+    const room = await loadRoom(roomId);
     if (!room) return null;
-    const member = room.members[0];
+    const member = room.members.find(m => m.userId === (userId ?? ''));
     if (!member || member.status === 'PENDING') return 'You have not been let into this room yet';
     if (member.status === 'KICKED') return 'You were removed from this room';
     if (needWrite && RANK[member.role] < RANK.WRITE) return 'You have read-only access in this room';
@@ -447,6 +482,6 @@ export async function documentAccess(roomId: string, userId: string): Promise<{ 
 
 /** For the control socket: anyone waiting or inside may listen */
 export async function mayListen(roomId: string, userId: string): Promise<boolean> {
-    const member = await prisma.collabMember.findUnique({ where: where(roomId, userId) });
+    const member = (await loadRoom(roomId))?.members.find(m => m.userId === userId);
     return !!member && (member.status === 'ACTIVE' || member.status === 'PENDING');
 }

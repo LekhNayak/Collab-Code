@@ -1,24 +1,15 @@
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
-import jwt from 'jsonwebtoken';
 import type { Request } from 'express';
 
 // For authenticated routes, key by user ID; fall back to normalized IP for guests.
 // ipKeyGenerator handles IPv6 normalization so users can't bypass limits via address variants.
 const byUserId = (req: Request) => (req as any).user?.id ?? ipKeyGenerator(req.ip ?? '');
 
-// The global limiter runs before requireAuth, so read the user from the token itself.
+// The global limiter runs after attachUser (which verified the token once), before requireAuth.
 // Keying by IP alone would make a whole classroom behind one router share a single budget.
 const byTokenUserOrIp = (req: Request) => {
-    const header = req.headers.authorization;
-    if (header?.startsWith('Bearer ')) {
-        try {
-            const decoded: any = jwt.verify(header.slice(7), process.env.JWT_SECRET || 'secret');
-            if (decoded?.id) return `user:${decoded.id}`;
-        } catch {
-            // invalid token: fall through to the IP
-        }
-    }
-    return ipKeyGenerator(req.ip ?? '');
+    const id = (req as any).user?.id;
+    return id ? `user:${id}` : ipKeyGenerator(req.ip ?? '');
 };
 
 // ── Auth ──────────────────────────────────────────────────────────────────────

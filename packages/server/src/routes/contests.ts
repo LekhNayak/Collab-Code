@@ -24,6 +24,8 @@ import { clip, clipTable, parseSqlTable, MAX_SHOWN_ROWS } from '../services/cont
 import {
     runSql, dumpSqlTables, SQL_MAX_TIME_LIMIT_MS, SQL_MEMORY_LIMIT_MB, type NamedSqlTable,
 } from '../services/contest/sqlRunner';
+import { armContestEnd, closeSockets, contestKey, setReadOnly } from '../socket/registry';
+import { clientGone } from './execution';
 
 const router = Router();
 
@@ -331,6 +333,7 @@ router.patch('/:id', handle(async (req, res) => {
     }
     const updated = await prisma.contest.update({ where: { id: contest.id }, data });
     if (data.leaderboard !== undefined) invalidateLeaderboard(contest.id);
+    if (data.endsAt !== undefined && phaseOf(updated) === 'LIVE') armContestEnd(contest.id, updated.endsAt);
     res.json(contestSummary(updated));
 }));
 
@@ -365,6 +368,7 @@ router.post('/:id/end', handle(async (req, res) => {
     const { contest, user } = await loadOwned(req, req.params.id);
     if (phaseOf(contest) !== 'LIVE') throw new HttpError(409, 'The contest is not running');
     const updated = await prisma.contest.update({ where: { id: contest.id }, data: { endsAt: new Date() } });
+    armContestEnd(contest.id, updated.endsAt); // already passed: every open editor becomes read-only now
     await logEvent(contest.id, user.id, 'END');
     invalidateLeaderboard(contest.id);
     res.json(contestSummary(updated));
@@ -659,7 +663,12 @@ router.post('/:id/run', contestRunLimiter, handle(async (req, res) => {
     const problem = await problemOf(access.contest, req.body?.problemId);
     const { code, language } = validateSubmission(access.contest, problem, req.body);
     if (problem.kind === 'SQL') return res.json(await runSqlForParticipant(problem, code, req.body));
-    const limits = { timeLimitMs: problem.timeLimitMs, memoryLimitMb: problem.memoryLimitMb, priority: PRIORITY_INTERACTIVE };
+    const limits = {
+        timeLimitMs: problem.timeLimitMs,
+        memoryLimitMb: problem.memoryLimitMb,
+        priority: PRIORITY_INTERACTIVE,
+        signal: clientGone(res), // the participant closed the tab: give the Wandbox slot back
+    };
 
     if (req.body?.mode === 'custom') {
         const stdin = normalizeNewlines(typeof req.body.stdin === 'string' ? req.body.stdin : '');
@@ -849,20 +858,34 @@ router.post('/:id/proctor', contestEventLimiter, handle(async (req, res) => {
 
     const type = String(req.body?.type ?? '');
     if (type === 'TAB_SWITCH') {
-        const tabSwitchCount = participant.tabSwitchCount + 1;
-        const block = participant.status === 'ACTIVE' && tabSwitchCount >= access.contest.maxTabSwitches;
         const reason = 'Blocked automatically: too many tab switches';
-        const updated = await prisma.contestParticipant.update({
-            where: { id: participant.id },
-            data: { tabSwitchCount, ...(block ? { status: 'BLOCKED', blockedReason: reason } : {}) },
-        });
-        await logEvent(access.contest.id, access.user.id, 'TAB_SWITCH', { count: tabSwitchCount });
-        if (block) await logEvent(access.contest.id, access.user.id, 'BLOCK', { reason, automatic: true });
+        const max = access.contest.maxTabSwitches;
+        // Count and decide the block in one statement, so two quick switches can't both read the old count
+        // The locking subquery in FROM runs before the update and captures the status it replaces, so exactly
+        // one request (the one that crosses the limit) sees the ACTIVE -> BLOCKED change and logs it
+        const [updated] = await prisma.$queryRaw<Array<{ status: string; blockedReason: string | null; tabSwitchCount: number; wasActive: boolean }>>`
+            UPDATE "ContestParticipant" p
+            SET "tabSwitchCount" = p."tabSwitchCount" + 1,
+                "status" = CASE WHEN p."status" = 'ACTIVE' AND p."tabSwitchCount" + 1 >= ${max}::int
+                                THEN 'BLOCKED'::"ContestParticipantStatus" ELSE p."status" END,
+                "blockedReason" = CASE WHEN p."status" = 'ACTIVE' AND p."tabSwitchCount" + 1 >= ${max}::int
+                                       THEN ${reason} ELSE p."blockedReason" END
+            FROM (
+                SELECT "id", "status" AS "oldStatus" FROM "ContestParticipant" WHERE "id" = ${participant.id} FOR UPDATE
+            ) old
+            WHERE p."id" = old."id"
+            RETURNING p."status"::text AS "status", p."blockedReason", p."tabSwitchCount",
+                      (old."oldStatus" = 'ACTIVE') AS "wasActive"`;
+        if (!updated) throw new HttpError(404, 'Join the contest first');
+        const blockedNow = updated.wasActive && updated.status === 'BLOCKED';
+        if (blockedNow) setReadOnly(contestKey(access.contest.id, access.user.id), true);
+        await logEvent(access.contest.id, access.user.id, 'TAB_SWITCH', { count: updated.tabSwitchCount });
+        if (blockedNow) await logEvent(access.contest.id, access.user.id, 'BLOCK', { reason, automatic: true });
         return res.json({
             blocked: updated.status === 'BLOCKED',
             reason: updated.blockedReason,
-            tabSwitchCount,
-            maxTabSwitches: access.contest.maxTabSwitches,
+            tabSwitchCount: updated.tabSwitchCount,
+            maxTabSwitches: max,
         });
     }
     if (type === 'FULLSCREEN_EXIT' || type === 'PASTE') {
@@ -938,6 +961,10 @@ router.post('/:id/participants/:uid/:action', handle(async (req, res) => {
         throw new HttpError(400, 'Unknown action');
     }
     const updated = await prisma.contestParticipant.update({ where: { id: participant.id }, data });
+    // Apply to the participant's open editor too, not only to their next connection
+    const key = contestKey(contest.id, participant.userId);
+    if (action === 'remove') closeSockets(key, 4003, 'removed');
+    else setReadOnly(key, action === 'block' || phaseOf(contest) !== 'LIVE');
     await logEvent(contest.id, participant.userId, action.toUpperCase() as 'BLOCK' | 'UNBLOCK' | 'REMOVE', { by: user.username });
     invalidateLeaderboard(contest.id);
     res.json({ status: updated.status });

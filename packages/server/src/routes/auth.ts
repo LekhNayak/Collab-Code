@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
-import jwt from 'jsonwebtoken';
+import { signToken } from '../config/jwt';
 import prisma from '../db';
 import { requireAuth } from '../middleware/auth';
 import { loginLimiter, registerLimiter, guestLimiter } from '../middleware/rateLimiter';
@@ -9,11 +9,7 @@ const router = Router();
 
 router.post('/guest', guestLimiter, (req, res) => {
     const guestId = 'guest-' + Math.random().toString(36).substring(7);
-    const token = jwt.sign(
-        { id: guestId, username: `Guest_${guestId.substring(6)}` },
-        process.env.JWT_SECRET || 'secret',
-        { expiresIn: '7d' }
-    );
+    const token = signToken({ id: guestId, username: `Guest_${guestId.substring(6)}` }, { expiresIn: '7d' });
     res.json({ token, user: { id: guestId, username: `Guest_${guestId.substring(6)}` } });
 });
 
@@ -39,11 +35,7 @@ router.post('/register', registerLimiter, async (req, res) => {
             data: { username, email, password: hashedPassword }
         });
 
-        const token = jwt.sign(
-            { id: user.id, username: user.username, role: (user as any).role },
-            process.env.JWT_SECRET || 'secret',
-            { expiresIn: '7d' }
-        );
+        const token = signToken({ id: user.id, username: user.username, role: (user as any).role }, { expiresIn: '7d' });
 
         res.json({
             token,
@@ -73,11 +65,7 @@ router.post('/login', loginLimiter, async (req, res) => {
             return res.status(400).json({ error: 'Invalid credentials' });
         }
 
-        const token = jwt.sign(
-            { id: user.id, username: user.username, role: (user as any).role },
-            process.env.JWT_SECRET || 'secret',
-            { expiresIn: '7d' }
-        );
+        const token = signToken({ id: user.id, username: user.username, role: (user as any).role }, { expiresIn: '7d' });
 
         res.json({
             token,

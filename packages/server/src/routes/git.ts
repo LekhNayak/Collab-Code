@@ -9,8 +9,13 @@ import { cloneLimiter } from '../middleware/rateLimiter';
 import prisma from '../db';
 import multer from 'multer';
 import AdmZip from 'adm-zip';
+import yazl from 'yazl';
 import path from 'path';
 import fs from 'fs';
+
+// A zip upload may expand to at most this much (its entries declare their sizes), so a small "zip bomb"
+// can't fill the disk or the memory
+const MAX_ZIP_EXPANDED_BYTES = Number(process.env.MAX_ZIP_EXPANDED_BYTES) || 100 * 1024 * 1024;
 
 const router = Router();
 
@@ -533,14 +538,20 @@ router.post('/upload/:workspaceId', upload.any(), async (req: Request, res: Resp
                 return res.status(400).json({ error: 'No zip file uploaded' });
             }
 
+            // diskStorage writes to 'path', not 'buffer'
+            const zip = new AdmZip(fs.readFileSync((zipFile as any).path));
+            const entries = zip.getEntries();
+            const expanded = entries.reduce((sum, e) => sum + (e.isDirectory ? 0 : e.header.size), 0);
+            if (expanded > MAX_ZIP_EXPANDED_BYTES) {
+                return res.status(413).json({
+                    error: `This zip expands to ${Math.round(expanded / 1024 / 1024)} MB; the limit is ${Math.round(MAX_ZIP_EXPANDED_BYTES / 1024 / 1024)} MB`,
+                });
+            }
+
             const uploaded = await inWorkspace(workspaceId, async () => {
                 await flushWorkspace(workspaceId);
-
-                // diskStorage writes to 'path', not 'buffer'
-                const fileData = fs.readFileSync((zipFile as any).path);
-                const zip = new AdmZip(fileData);
-                const entries = zip.getEntries();
                 let count = 0;
+                let written = 0;
 
                 // Detect common top-level folder so we can strip it (matches folder-upload behaviour)
                 const allEntryNames = entries.map(e => e.entryName.replace(/\\/g, '/'));
@@ -565,6 +576,9 @@ router.post('/upload/:workspaceId', upload.any(), async (req: Request, res: Resp
                     if (!relativePath || path.isAbsolute(relativePath)) continue;
 
                     const buffer = entry.getData();
+                    // Entries can lie about their size: count what actually came out
+                    written += buffer.length;
+                    if (written > MAX_ZIP_EXPANDED_BYTES) break;
                     gitService.writeFileRaw(workspaceId, relativePath, buffer);
                     count++;
                 }
@@ -654,7 +668,26 @@ router.post('/upload/:workspaceId', upload.any(), async (req: Request, res: Resp
     }
 });
 
-// Download a file, folder, or the entire workspace as a ZIP
+// Everything under a folder, as zip entry names relative to it (empty folders included, like before)
+function listForZip(root: string): { files: Array<[abs: string, name: string]>; emptyDirs: string[] } {
+    const files: Array<[string, string]> = [];
+    const emptyDirs: string[] = [];
+    const visit = (dir: string) => {
+        const entries = fs.readdirSync(dir, { withFileTypes: true });
+        const rel = path.relative(root, dir).split(path.sep).join('/');
+        if (entries.length === 0 && rel) emptyDirs.push(rel);
+        for (const entry of entries) {
+            const abs = path.join(dir, entry.name);
+            if (entry.isDirectory()) visit(abs);
+            else if (entry.isFile()) files.push([abs, path.relative(root, abs).split(path.sep).join('/')]);
+        }
+    };
+    visit(root);
+    return { files, emptyDirs };
+}
+
+// Download a file, folder, or the entire workspace as a ZIP. The zip is streamed as it's built instead of
+// being assembled in memory first, which could use hundreds of MB on a 512 MB instance.
 router.get('/download/:workspaceId', async (req: Request, res: Response) => {
     try {
         const { workspaceId } = req.params;
@@ -676,10 +709,8 @@ router.get('/download/:workspaceId', async (req: Request, res: Response) => {
             if (!fs.existsSync(targetPath)) return null;
             if (fs.statSync(targetPath).isFile()) return { file: targetPath };
 
-            // It's a directory, zip it
-            const zip = new AdmZip();
-            zip.addLocalFolder(targetPath);
-            return { zipName, zipBuffer: zip.toBuffer() };
+            // It's a directory: list it under the lock, stream it after
+            return { zipName, ...listForZip(targetPath) };
         });
 
         if (!result) {
@@ -689,12 +720,22 @@ router.get('/download/:workspaceId', async (req: Request, res: Response) => {
             return res.download(result.file as string);
         }
 
+        const zip = new yazl.ZipFile();
+        for (const [abs, name] of result.files) zip.addFile(abs, name);
+        for (const dir of result.emptyDirs) zip.addEmptyDirectory(dir);
+        zip.end();
+
         res.set('Content-Type', 'application/zip');
         res.set('Content-Disposition', `attachment; filename="${result.zipName}"`);
-        res.send(result.zipBuffer);
+        const fail = (err: Error) => {
+            console.error('Download error:', err);
+            res.destroy(err); // headers are gone already: cut the transfer so the client sees it failed
+        };
+        (zip as any).on?.('error', fail);
+        zip.outputStream.on('error', fail).pipe(res);
     } catch (error: any) {
         console.error('Download error:', error);
-        res.status(500).json({ error: error.message || 'Download failed' });
+        if (!res.headersSent) res.status(500).json({ error: error.message || 'Download failed' });
     }
 });
 

@@ -1,0 +1,71 @@
+# Testing
+
+[Back to the README](../README.md)
+
+- [Automated tests](#automated-tests)
+- [Checking the UI by hand](#checking-the-ui-by-hand)
+- [Measuring performance](#measuring-performance)
+
+## Automated tests
+
+The server has a test suite (Vitest and Supertest) that runs against a real Postgres database. Before the run it rebuilds that database from the migrations, so **use a database you don't mind wiping**. The suite refuses any host other than `localhost`, `127.0.0.1` or `postgres`.
+
+```bash
+docker compose up -d --wait postgres
+docker compose exec postgres createdb -U colab colab_test
+
+cd packages/server
+TEST_DATABASE_URL=postgresql://colab:colab@localhost:5432/colab_test npm test
+```
+
+On Windows PowerShell, set the variable first: `$env:TEST_DATABASE_URL = "postgresql://colab:colab@localhost:5432/colab_test"`.
+
+GitHub Actions runs the same suite, the server type-check and the client build on every push and pull request ([`ci.yml`](../.github/workflows/ci.yml)).
+
+What it covers:
+
+| File | What it checks |
+|---|---|
+| `judge.test.ts` | Claiming the oldest submission atomically and never twice, scoring, stopping when a claim is lost, requeueing on shutdown and after a crash, and **no database queries while idle** |
+| `execution.test.ts` | The Wandbox rate gate (judging's guaranteed share, cancellation, the waiting limit), input limits, and a Piston reached through an ngrok-style tunnel |
+| `http.test.ts` | `/healthz` without database access, metrics access, auth messages, body limits, exact tab-switch counting under concurrent requests (exams and contests), exam log previews, session filtering |
+| `ws.test.ts` | Who may open which WebSocket, and blocks, removals and the end of a contest reaching editors that are already open |
+| `rooms.test.ts` | The room access cache: repeated checks answered from memory, and every role change seen immediately |
+| `workspace.test.ts` | Restoring a wiped workspace in size-limited batches, streamed downloads, refusing zip bombs |
+
+## Checking the UI by hand
+
+Click through this list after a change that touches the client, or before a release. Use two browsers (or a normal and a private window) for the multi-user steps.
+
+**Start-up**
+- [ ] With the API stopped or asleep, open the app: the "Starting the server" notice appears after a few seconds and goes away once the API answers.
+- [ ] Log in, register, and continue as a guest.
+
+**Collab room**
+- [ ] Create a room, choosing the role newcomers get. The file tree and panels appear before the editor finishes loading.
+- [ ] Open, edit, rename and delete files. The tree updates once per change, and the unsaved dot appears while typing and clears after the autosave or Ctrl+S.
+- [ ] A second person asks to join; approve them; both see each other's named cursors moving.
+- [ ] Change their role to read-only and back: their edits stop and then work again without a reload.
+- [ ] Remove them: their editor stops reconnecting and they see that they were removed.
+- [ ] Post and delete comments.
+- [ ] Run code in the terminal; run Python with input.
+- [ ] Git panel: status, commit. Upload a zip and a folder; download the workspace and a folder.
+
+**Exam**
+- [ ] Create an exam as an admin; join as a student; the student's editor works.
+- [ ] Switch tabs three times: the student is blocked, and their editor stops accepting changes.
+- [ ] In the monitor, see the student's code live and the log (paste alerts show the start of the pasted text; runs show exit code and time).
+- [ ] Unblock the student (they reload and can edit again), then remove them.
+
+**Contest**
+- [ ] Create a contest with a problem and tests, start it, join as a participant.
+- [ ] Run the samples, then submit: the verdict arrives and the leaderboard updates.
+- [ ] As the organizer, block a participant (their editor turns read-only), unblock, and end the contest (every editor turns read-only).
+- [ ] An SQL problem judges correctly.
+
+**Monitors in the background**
+- [ ] Leave the exam monitor, contest monitor or collab admin page in a background tab: it stops refreshing (no requests in the browser's network panel), and refreshes as soon as you return to it.
+
+## Measuring performance
+
+`GET /internal/metrics` (see [Deployment](deployment.md#measuring)) shows what to compare before and after a change: database queries in the last minute (0 when nobody is using the app), memory, event-loop delay and open WebSockets by kind.

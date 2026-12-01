@@ -1,12 +1,16 @@
 import { Server } from 'http';
 import { WebSocketServer } from 'ws';
 import { setupWSConnection } from 'y-websocket/bin/utils';
-import jwt from 'jsonwebtoken';
 import prisma from '../db';
+import { verifyToken } from '../config/jwt';
+import { metrics } from '../metrics';
 import { initCollabPersistence, docNameFor, isLive } from '../collab/persistence';
 import { isValidWorkspaceId } from '../services/WorkspaceStore';
 import { phaseOf } from '../services/contest/access';
 import { attachControl, attachDocSocket, documentAccess, mayListen } from '../collab/rooms';
+import { armContestEnd, contestKey, examKey, registerDocSocket } from './registry';
+
+const LOG_CONNECTIONS = (process.env.LOG_REQUESTS ?? (process.env.NODE_ENV === 'production' ? 'errors' : 'all')) === 'all';
 
 // Drops document updates from a read-only client while still letting it receive the document:
 // sync step 1 (asking for state) and awareness (cursors/presence) pass through, sync step 2 and
@@ -29,7 +33,9 @@ export const setupWebSocket = (server: Server) => {
     const wss = new WebSocketServer({ noServer: true });
 
     wss.on('connection', (ws: any, req: any, socketConfig: any) => {
-        const { docName, isReadOnly, collab } = socketConfig as any;
+        const { docName, isReadOnly, collab, kind, registryKey } = socketConfig as any;
+        metrics.wsOpened(kind);
+        ws.on('close', () => metrics.wsClosed(kind));
 
         // The control channel carries room events (who is here, requests, roles, comments), not the document
         if (collab?.control) {
@@ -45,9 +51,8 @@ export const setupWebSocket = (server: Server) => {
         ws.readOnly = !!isReadOnly;
         makeReadOnly(ws);
         if (collab) attachDocSocket(ws, collab.roomId, collab.userId, !!isReadOnly);
+        if (registryKey) registerDocSocket(registryKey, ws);
         setupWSConnection(ws, req, { docName });
-
-        console.log(`[WS] Yjs doc registered: "${docName}"`);
     });
 
     server.on('upgrade', async (request, socket, head) => {
@@ -61,8 +66,7 @@ export const setupWebSocket = (server: Server) => {
                 return socket.destroy();
             }
 
-            const secret = process.env.JWT_SECRET || 'secret';
-            const decoded: any = jwt.verify(token, secret);
+            const decoded: any = verifyToken(token);
 
             // Get mode and IDs from query params (explicit) or fallback to URL path
             const mode = url.searchParams.get('mode');
@@ -72,6 +76,8 @@ export const setupWebSocket = (server: Server) => {
             let docName: string;
             let isReadOnly = false;
             let collab: { roomId: string; userId: string; control?: boolean } | undefined;
+            let kind = 'collab';                    // for metrics
+            let registryKey: string | undefined;    // exam/contest sockets a block or the contest end can reach
 
             if (mode === 'admin-monitor' || pathRoomId.startsWith('EX-')) {
                 // Exam modes need the real user (role, exam session); collab only needs the token
@@ -104,6 +110,7 @@ export const setupWebSocket = (server: Server) => {
                     }
                     docName = docNameFor(workspaceIds.find(isLive) ?? workspaceIds[0]);
                     isReadOnly = true;
+                    kind = 'admin-monitor';
                 } else {
                     // ── EXAM mode: student or admin entering an exam room ──
                     const room = await prisma.room.findFirst({ where: { name: pathRoomId } });
@@ -129,11 +136,19 @@ export const setupWebSocket = (server: Server) => {
                             await prisma.examSession.create({
                                 data: { examId: exam.id, userId: user.id, status: 'ACTIVE' }
                             });
+                        } else if (session.status === 'REMOVED') {
+                            socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+                            return socket.destroy();
+                        } else if (session.isBlocked) {
+                            // Still sees their code, can't change it until an admin unblocks them
+                            isReadOnly = true;
                         }
+                        registryKey = examKey(exam.id, user.id);
                     }
 
                     // Per-user isolation: each student (and the admin) gets their own workspace
                     docName = docNameFor(`${pathRoomId}__${user.id}`);
+                    kind = 'exam';
                 }
             } else if (mode === 'contest-monitor') {
                 // ── CONTEST MONITOR: the organizer watching one participant's code (read-only) ──
@@ -150,6 +165,7 @@ export const setupWebSocket = (server: Server) => {
                 }
                 docName = docNameFor(`${contest.code}__${participantId}`);
                 isReadOnly = true;
+                kind = 'contest-monitor';
             } else if (pathRoomId.startsWith('CT-')) {
                 // ── CONTEST: a participant's own workspace; editable only while the contest is live ──
                 const contest = await prisma.contest.findUnique({ where: { code: pathRoomId } });
@@ -169,8 +185,12 @@ export const setupWebSocket = (server: Server) => {
                         return socket.destroy();
                     }
                     isReadOnly = phase === 'ENDED';
+                    registryKey = contestKey(contest.id, String(decoded.id));
+                    // Open documents become read-only the moment the contest ends
+                    if (phase === 'LIVE') armContestEnd(contest.id, contest.endsAt);
                 }
                 docName = docNameFor(`${contest.code}__${decoded.id}`);
+                kind = 'contest';
             } else {
                 // ── COLLAB mode: shared workspace per room; guests are allowed ──
                 // (ex-/ct- in any case are reserved so a collab room can't alias an exam or contest workspace)
@@ -189,6 +209,7 @@ export const setupWebSocket = (server: Server) => {
                         return socket.destroy();
                     }
                     collab = { roomId: pathRoomId, userId, control: true };
+                    kind = 'collab-control';
                 } else {
                     const access = await documentAccess(pathRoomId, userId);
                     if (access) {
@@ -202,10 +223,12 @@ export const setupWebSocket = (server: Server) => {
                 }
             }
 
-            console.log(`[WS] user=${decoded.username} role=${decoded.role || 'GUEST'} path=${pathRoomId} mode=${mode || 'normal'} → doc="${docName}" readOnly=${isReadOnly}`);
+            if (LOG_CONNECTIONS) {
+                console.log(`[WS] user=${decoded.username} role=${decoded.role || 'GUEST'} path=${pathRoomId} mode=${mode || 'normal'} → doc="${docName}" readOnly=${isReadOnly}`);
+            }
 
             wss.handleUpgrade(request, socket, head, (ws) => {
-                wss.emit('connection', ws, request, { docName, isReadOnly, collab });
+                wss.emit('connection', ws, request, { docName, isReadOnly, collab, kind, registryKey });
             });
         } catch (err: any) {
             console.error('[WS Upgrade] Error:', err.message);

@@ -3,9 +3,14 @@ import prisma from '../db';
 import { requireAuth, requireRole } from '../middleware/auth';
 import { executeDirectly } from '../services/executionService';
 import { examEventLimiter, executionLimiter } from '../middleware/rateLimiter';
+import { clientGone } from './execution';
+import { closeSockets, examKey, setReadOnly } from '../socket/registry';
 import crypto from 'crypto';
 
 const router = Router();
+
+// A student is blocked automatically on this many tab switches
+const MAX_TAB_SWITCHES = 3;
 
 // ══════════════════════════════════════════════════════
 // STATIC / LITERAL routes MUST come BEFORE /:id routes
@@ -104,15 +109,48 @@ router.get('/:id/meta', async (req: Request, res: Response) => {
     }
 });
 
+// Execution results kept in the exam log: enough to show and audit a run, never megabytes of output
+const MAX_LOGGED_OUTPUT = 2000;
+const SNAPSHOT_PREVIEW_CHARS = 200;
+
+function compactExecuteDetails(details: string | null): string | null {
+    if (!details) return details;
+    try {
+        const r = JSON.parse(details);
+        return JSON.stringify({
+            status: r.status,
+            exitCode: r.exitCode,
+            executionTime: r.executionTime,
+            ...(r.error ? { error: String(r.error).slice(0, MAX_LOGGED_OUTPUT) } : {}),
+            ...(r.stdout ? { stdout: String(r.stdout).slice(0, MAX_LOGGED_OUTPUT) } : {}),
+            ...(r.stderr ? { stderr: String(r.stderr).slice(0, MAX_LOGGED_OUTPUT) } : {}),
+        });
+    } catch {
+        return details.slice(0, MAX_LOGGED_OUTPUT);
+    }
+}
+
 // GET /exam/:id/logs -> Get all exam logs (Admin)
+// The list carries a preview of each code snapshot (the monitor shows 80 characters) and compact execution
+// details, in one query, instead of every snapshot and every run's full output on each 10-second refresh.
 router.get('/:id/logs', requireRole('ADMIN'), async (req: Request, res: Response) => {
     try {
-        const logs = await prisma.examLog.findMany({
-            where: { examId: req.params.id },
-            include: { user: { select: { username: true, email: true } } },
-            orderBy: { createdAt: 'desc' },
-        });
-        res.status(200).json(logs);
+        const rows = await prisma.$queryRaw<Array<{
+            id: string; examId: string; userId: string; eventType: string; codeSnapshot: string | null;
+            details: string | null; createdAt: Date; username: string; email: string | null;
+        }>>`
+            SELECT l."id", l."examId", l."userId", l."eventType"::text AS "eventType",
+                   left(l."codeSnapshot", ${SNAPSHOT_PREVIEW_CHARS}::int) AS "codeSnapshot",
+                   l."details", l."createdAt", u."username", u."email"
+            FROM "ExamLog" l
+            JOIN "User" u ON u."id" = l."userId"
+            WHERE l."examId" = ${req.params.id}
+            ORDER BY l."createdAt" DESC`;
+        res.status(200).json(rows.map(({ username, email, ...log }) => ({
+            ...log,
+            details: log.eventType === 'EXECUTE' ? compactExecuteDetails(log.details) : log.details,
+            user: { username, email },
+        })));
     } catch (err: any) {
         res.status(500).json({ error: 'Failed to fetch exam logs', details: err.message });
     }
@@ -247,15 +285,15 @@ router.post('/:id/execute', executionLimiter, async (req: Request, res: Response
     try {
         const { code, language, stdin, args } = req.body;
 
-        const result = await executeDirectly({ code, language, stdin, args });
+        const result = await executeDirectly({ code, language, stdin, args, signal: clientGone(res) });
 
         await prisma.examLog.create({
             data: {
                 examId: req.params.id,
                 userId: (req.user as any).id,
                 eventType: 'EXECUTE',
-                codeSnapshot: code,
-                details: JSON.stringify(result),
+                codeSnapshot: typeof code === 'string' ? code : null,
+                details: compactExecuteDetails(JSON.stringify(result)),
             },
         }).catch((err: any) => console.error('[Exam Execution Log Error]', err));
 
@@ -290,37 +328,36 @@ router.post('/:id/tab-switch', examEventLimiter, async (req: Request, res: Respo
         const examId = req.params.id;
         const userId = (req.user as any).id;
         
-        // Log the event
-        const log = await prisma.examLog.create({
-            data: {
-                examId,
-                userId,
-                eventType: 'TAB_SWITCH',
-                details: JSON.stringify({ message: 'User switched tabs' }),
-            },
-        });
-        
-        // Update session
-        let session = await prisma.examSession.findFirst({
-            orderBy: { startTime: 'asc' },
-            where: { examId, userId, status: 'ACTIVE' }
-        });
-        
-        if (session) {
-            const newCount = session.tabSwitchCount + 1;
-            const shouldBlock = newCount >= 3;
-            
-            session = await prisma.examSession.update({
-                where: { id: session.id },
+        // Log the event, and count it on the student's (oldest) active session in the same statement that
+        // decides the block, so two quick switches can't both read the old count
+        const now = new Date().toISOString();
+        const [log, sessions] = await Promise.all([
+            prisma.examLog.create({
                 data: {
-                    tabSwitchCount: newCount,
-                    isBlocked: shouldBlock ? true : session.isBlocked,
-                    blockedAt: shouldBlock && !session.isBlocked ? new Date() : session.blockedAt,
-                    blockedReason: shouldBlock && !session.isBlocked ? 'Exceeded maximum tab switches' : session.blockedReason
-                }
-            });
-        }
-        res.status(201).json({ log, session });
+                    examId,
+                    userId,
+                    eventType: 'TAB_SWITCH',
+                    details: JSON.stringify({ message: 'User switched tabs' }),
+                },
+            }),
+            prisma.$queryRaw<any[]>`
+                UPDATE "ExamSession" s
+                SET "tabSwitchCount" = s."tabSwitchCount" + 1,
+                    "isBlocked" = s."isBlocked" OR s."tabSwitchCount" + 1 >= ${MAX_TAB_SWITCHES}::int,
+                    "blockedAt" = CASE WHEN NOT s."isBlocked" AND s."tabSwitchCount" + 1 >= ${MAX_TAB_SWITCHES}::int
+                                       THEN (${now}::timestamptz AT TIME ZONE 'UTC') ELSE s."blockedAt" END,
+                    "blockedReason" = CASE WHEN NOT s."isBlocked" AND s."tabSwitchCount" + 1 >= ${MAX_TAB_SWITCHES}::int
+                                           THEN 'Exceeded maximum tab switches' ELSE s."blockedReason" END
+                WHERE s."id" = (
+                    SELECT "id" FROM "ExamSession"
+                    WHERE "examId" = ${examId} AND "userId" = ${userId} AND "status" = 'ACTIVE'
+                    ORDER BY "startTime" ASC
+                    LIMIT 1
+                )
+                RETURNING s.*`,
+        ]);
+        if (sessions[0]?.isBlocked) setReadOnly(examKey(examId, userId), true);
+        res.status(201).json({ log, session: sessions[0] ?? null });
     } catch (err: any) {
         res.status(500).json({ error: 'Failed to save tab-switch log', details: err.message });
     }
@@ -377,6 +414,7 @@ router.post('/:id/block', requireRole('ADMIN'), async (req: Request, res: Respon
                 blockedReason: reason || 'Blocked by admin'
             }
         });
+        setReadOnly(examKey(req.params.id, userId), true);
         res.status(200).json(updated);
     } catch (err: any) {
         res.status(500).json({ error: 'Failed to block student', details: err.message });
@@ -402,6 +440,7 @@ router.post('/:id/unblock', requireRole('ADMIN'), async (req: Request, res: Resp
                 tabSwitchCount: 0 // Resetting count so they don't get blocked immediately again
             }
         });
+        setReadOnly(examKey(req.params.id, userId), false);
         res.status(200).json(updated);
     } catch (err: any) {
         res.status(500).json({ error: 'Failed to unblock student', details: err.message });
@@ -436,6 +475,7 @@ router.post('/:id/remove-student', requireRole('ADMIN'), async (req: Request, re
                 details: JSON.stringify({ message: 'Student removed from exam by admin' }),
             }
         });
+        closeSockets(examKey(req.params.id, userId), 4003, 'removed');
 
         res.status(200).json(updated);
     } catch (err: any) {

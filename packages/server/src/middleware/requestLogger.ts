@@ -85,6 +85,12 @@ function getUserInfo(req: Request): string {
     return `${colors.magenta}${user.username || user.id || 'unknown'}${colors.reset}`;
 }
 
+// Every console.log is a synchronous write to the platform's log pipe, and polling clients make one
+// request a second each. In production log only what's worth reading: errors and slow requests.
+// LOG_REQUESTS=all logs everything (the default outside production), LOG_REQUESTS=errors only those.
+const LOG_ALL = (process.env.LOG_REQUESTS ?? (process.env.NODE_ENV === 'production' ? 'errors' : 'all')) === 'all';
+const SLOW_REQUEST_MS = 1000;
+
 export const requestLogger = (req: Request, res: Response, next: NextFunction) => {
     const startTime = process.hrtime.bigint();
     const timestamp = new Date().toISOString();
@@ -103,6 +109,7 @@ export const requestLogger = (req: Request, res: Response, next: NextFunction) =
         const endTime = process.hrtime.bigint();
         const durationMs = Number(endTime - startTime) / 1e6;
         const status = res.statusCode;
+        if (!LOG_ALL && status < 400 && durationMs < SLOW_REQUEST_MS) return;
 
         const methodColor = getMethodColor(req.method);
         const statusColor = getStatusColor(status);
