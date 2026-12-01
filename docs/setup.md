@@ -14,7 +14,7 @@
 
 - **Node.js** 20.19 or newer, or 22.12 or newer (Vite 8 needs it)
 - **npm** 7 or newer, for workspaces
-- **PostgreSQL** 14 or newer. For development, `docker compose up -d postgres` starts one (see [Database](#database)). Production uses the [Neon](https://neon.tech/) free tier.
+- **PostgreSQL** 14 or newer. For development, `docker compose up -d --wait postgres` starts one (see [Database](#database)). Production uses the [Neon](https://neon.tech/) free tier.
 
 Optional: **Piston** for sandboxed code execution, easiest to run with Docker. Without it, code runs on the free Wandbox API. See [Code execution](code-execution.md).
 
@@ -75,7 +75,7 @@ The server uses **Prisma** with PostgreSQL, and the schema changes through migra
 For development, start the local database and apply the migrations:
 
 ```bash
-docker compose up -d postgres
+docker compose up -d --wait postgres
 cd packages/server
 cp .env.example .env      # points DATABASE_URL at the local database
 npm run db:migrate        # prisma migrate dev

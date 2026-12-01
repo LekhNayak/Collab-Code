@@ -11,7 +11,7 @@
 The server has a test suite (Vitest and Supertest) that runs against a real Postgres database. Before the run it rebuilds that database from the migrations, so **use a database you don't mind wiping**. The suite refuses any host other than `localhost`, `127.0.0.1` or `postgres`.
 
 ```bash
-docker compose up -d postgres
+docker compose up -d --wait postgres
 docker compose exec postgres createdb -U colab colab_test
 
 cd packages/server

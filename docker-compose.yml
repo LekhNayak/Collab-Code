@@ -11,8 +11,16 @@ services:
       POSTGRES_DB: colab
     ports:
       - "5432:5432"
+    # A named volume, not ./postgres_data: that folder may hold an older project's PostgreSQL 15 data,
+    # which version 17 refuses to open (and bind mounts on Windows are slower)
     volumes:
-      - ./postgres_data:/var/lib/postgresql/data
+      - colab_pg17:/var/lib/postgresql/data
+    # Ready means accepting connections: `docker compose up -d --wait postgres` waits for it
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U colab -d colab"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
 
   redis:
     image: redis:7-alpine
@@ -39,3 +47,4 @@ services:
 
 volumes:
   piston_packages:
+  colab_pg17:
