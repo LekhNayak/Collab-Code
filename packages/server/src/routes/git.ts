@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { gitService } from '../services/GitService';
 import * as store from '../services/WorkspaceStore';
 import { inDbOrder, withLock } from '../collab/lock';
+import { SearchError, searchWorkspace } from '../services/search';
 import { inWorkspace, persist, canAccessWorkspace } from '../collab/workspace';
 import { filesAccessError } from '../collab/rooms';
 import { openFile, flushWorkspace, liveContent, detachPaths, writeDetached, reloadFromDisk, announceTreeChange } from '../collab/persistence';
@@ -125,6 +126,27 @@ router.get('/tree/:workspaceId', async (req: Request, res: Response) => {
         res.status(200).json(tree);
     } catch (error: any) {
         res.status(500).json({ error: error.message || 'Failed to retrieve file tree' });
+    }
+});
+
+// Search the workspace's files (the Search panel). Pending edits are saved to disk first, so results match what
+// people see in their editors.
+router.get('/search/:workspaceId', async (req: Request, res: Response) => {
+    const { workspaceId } = req.params;
+    const query = typeof req.query.q === 'string' ? req.query.q : '';
+    if (query.length > 500) return res.status(400).json({ error: 'Search text is too long' });
+    try {
+        // Saving needs the workspace lock; reading files for the search doesn't (it would hold up saves for seconds)
+        await inWorkspace(workspaceId, () => flushWorkspace(workspaceId));
+        const result = await searchWorkspace(gitService.getWorkspacePath(workspaceId), {
+            query,
+            regex: req.query.regex === '1',
+            matchCase: req.query.case === '1',
+        });
+        res.json(result);
+    } catch (error: any) {
+        if (error instanceof SearchError) return res.status(400).json({ error: error.message });
+        res.status(500).json({ error: error.message || 'Search failed' });
     }
 });
 
