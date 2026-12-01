@@ -30,6 +30,7 @@ What it covers:
 | `execution.test.ts` | The Wandbox rate gate (judging's guaranteed share, cancellation, the waiting limit), input limits, and a Piston reached through an ngrok-style tunnel |
 | `http.test.ts` | `/healthz` without database access, metrics access, auth messages, body limits, exact tab-switch counting under concurrent requests (exams and contests), exam log previews, session filtering |
 | `ws.test.ts` | Who may open which WebSocket, and blocks, removals and the end of a contest reaching editors that are already open |
+| `events.test.ts` | Who may subscribe to which events topic, and real actions (a block, a contest ending, an exam join) reaching the right subscribers |
 | `rooms.test.ts` | The room access cache: repeated checks answered from memory, and every role change seen immediately |
 | `workspace.test.ts` | Restoring a wiped workspace in size-limited batches, streamed downloads, refusing zip bombs |
 
@@ -63,8 +64,17 @@ Click through this list after a change that touches the client, or before a rele
 - [ ] As the organizer, block a participant (their editor turns read-only), unblock, and end the contest (every editor turns read-only).
 - [ ] An SQL problem judges correctly.
 
+**Live updates** (two windows side by side)
+- [ ] Contest: a submission's verdict appears without waiting, and its progress moves test by test; while it's queued, its place in line updates.
+- [ ] Contest: with the leaderboard drawer open in one window, a submission in the other changes the standings within a few seconds.
+- [ ] Contest: the organizer's monitor shows new submissions, joins and tab switches within about a second, without clicking anything.
+- [ ] Contest: blocking a participant from the monitor shows them the "blocked" page right away; ending the contest switches every participant to the ended view.
+- [ ] Exam: the admin monitor shows a student joining, running code and switching tabs within about a second.
+- [ ] Exam: blocking a student from the monitor shows them the block screen right away; unblocking reloads their page back into the exam.
+- [ ] In the browser's network panel, the contest page no longer requests its submission every second, and the monitors don't refresh every few seconds (WS tab: one `/_/events` connection carrying small messages).
+
 **Monitors in the background**
-- [ ] Leave the exam monitor, contest monitor or collab admin page in a background tab: it stops refreshing (no requests in the browser's network panel), and refreshes as soon as you return to it.
+- [ ] Leave the collab admin page in a background tab: it stops refreshing, and refreshes as soon as you return to it.
 
 ## Measuring performance
 

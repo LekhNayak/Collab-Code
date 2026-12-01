@@ -114,7 +114,29 @@ Connect to `ws://localhost:3001/<code>?token=<jwt>`. Each document connection jo
 |---|---|---|
 | Collab | `/<CR-code>` | The room's document. Read-only for people who can't edit. |
 | Collab control | `/<CR-code>?mode=collab-control` | Presence, join requests, roles and comments as JSON messages. |
-| Exam | `/<EX-code>` | The student's own document. |
+| Exam | `/<EX-code>` | The student's own document. Read-only while they're blocked; closed (code 4003) when they're removed. |
 | Exam monitor | `/?mode=admin-monitor&examId=&studentId=` | Read-only view of a student's document (admin). |
-| Contest | `/<CT-code>` | The participant's own document. Read-only after the contest ends. |
+| Contest | `/<CT-code>` | The participant's own document. Becomes read-only when they're blocked or the contest ends, and closes (4003) when they're removed. |
 | Contest monitor | `/?mode=contest-monitor&contestId=&participantId=` | Read-only view of a participant's document (organizer). |
+| Events | `/_/events?mode=events` | "This changed" notifications, so pages reload instead of polling. See below. |
+
+### Events
+
+One connection per browser tab. The client subscribes to topics; the server checks access once, when subscribing, and then sends a message whenever something on that topic changes. Messages only say *what* changed: the page reloads that part with the REST call it already uses, and also reloads once after every reconnect so nothing missed while offline is lost.
+
+```
+→ {"op":"sub","topic":"contest:<id>","ref":1}      ← {"op":"ok","ref":1,"topic":"contest:<id>"}
+→ {"op":"unsub","topic":"contest:<id>"}            ← {"op":"err","ref":1,"topic":...,"code":403,"error":"..."}
+→ {"op":"ping"}                                    ← {"op":"pong"}
+                                                   ← {"op":"msg","topic":...,"data":{...}}
+                                                   ← {"op":"hb"}  (every 25 s)
+```
+
+| Topic | Who may subscribe | Messages (`data`) |
+|---|---|---|
+| `user` | Anyone (their own) | `{type:"submission", contestId, id, status}` when their submission is claimed, makes progress or finishes; `{type:"contest-status", contestId, status}` when blocked, unblocked or removed; `{type:"exam-status", examId, blocked, removed, reason}` |
+| `contest:<id>` | The organizer and participants | `{type:"contest"}` on start, end, rescheduling or settings changes; `{type:"leaderboard"}` when standings change (at most every 3 s) |
+| `contest-admin:<id>` | The organizer | `{type:"changed", what:[...]}`, `what` naming submissions, participants, events, leaderboard or contest (at most every second) |
+| `exam:<id>` | Admins | `{type:"changed"}` on any join, run, alert, tab switch, block or removal (at most every second) |
+
+While a topic isn't confirmed (connecting, or a server without events), pages fall back to polling as before.
