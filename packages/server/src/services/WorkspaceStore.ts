@@ -22,6 +22,29 @@ const MAX_WORKSPACE_BYTES = Number(process.env.PERSIST_MAX_WORKSPACE_BYTES) || 2
 const MAX_WORKSPACE_FILES = Number(process.env.PERSIST_MAX_WORKSPACE_FILES) || 2000;
 
 const BATCH = 50;
+// Restoring reads file contents in batches of at most this many bytes, so a workspace of large files can't
+// pull 50 × 2 MB (plus Prisma's encoding) into memory at once on a 512 MB instance
+const RESTORE_BATCH_BYTES = 8 * 1024 * 1024;
+
+// Splits paths into batches of at most BATCH files and RESTORE_BATCH_BYTES bytes (a single larger file still
+// gets a batch of its own)
+export function restoreBatches(files: Array<{ path: string; size: number | null }>): string[][] {
+    const batches: string[][] = [];
+    let current: string[] = [];
+    let bytes = 0;
+    for (const f of files) {
+        const size = f.size ?? 0;
+        if (current.length > 0 && (current.length >= BATCH || bytes + size > RESTORE_BATCH_BYTES)) {
+            batches.push(current);
+            current = [];
+            bytes = 0;
+        }
+        current.push(f.path);
+        bytes += size;
+    }
+    if (current.length > 0) batches.push(current);
+    return batches;
+}
 
 // "/src/a.ts" form used by the file tree, the editor and the File table
 export function normalizePath(p: string): string {
@@ -60,7 +83,7 @@ export async function ensureOnDisk(ws: string): Promise<void> {
     const dir = gitService.getWorkspacePath(ws);
     if (checked.has(ws) && fs.existsSync(dir)) return;
 
-    const stored = await prisma.file.findMany({ where: { workspaceId: ws }, select: { path: true } });
+    const stored = await prisma.file.findMany({ where: { workspaceId: ws }, select: { path: true, size: true } });
 
     if (stored.length === 0) {
         // Nothing persisted yet: back-fill workspaces that predate persistence
@@ -69,10 +92,10 @@ export async function ensureOnDisk(ws: string): Promise<void> {
         return;
     }
 
-    const missing = stored.map(r => r.path).filter(p => !fs.existsSync(gitService.resolveFilePath(ws, p)));
-    for (let i = 0; i < missing.length; i += BATCH) {
+    const missing = stored.filter(r => !fs.existsSync(gitService.resolveFilePath(ws, r.path)));
+    for (const batch of restoreBatches(missing)) {
         const chunk = await prisma.file.findMany({
-            where: { workspaceId: ws, path: { in: missing.slice(i, i + BATCH) } },
+            where: { workspaceId: ws, path: { in: batch } },
             select: { path: true, data: true, content: true },
         });
         for (const f of chunk) {
