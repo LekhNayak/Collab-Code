@@ -11,6 +11,8 @@ export default defineConfig({
         alias: { yjs: require.resolve('yjs') },
     },
     test: {
+        // y-protocols imports yjs too: let Vite process it so that import goes through the alias above
+        server: { deps: { inline: ['y-protocols'] } },
         include: ['test/**/*.test.ts'],
         globalSetup: ['test/globalSetup.ts'],
         setupFiles: ['test/setup.ts'],

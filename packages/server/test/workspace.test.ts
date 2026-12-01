@@ -43,6 +43,38 @@ describe('restore batches', () => {
     });
 });
 
+describe('file tree and git', () => {
+    it('lists folders first, then files, alphabetically, without .git and node_modules', async () => {
+        const { token } = await createUser();
+        const ws = wsId();
+        gitService.writeFileRaw(ws, 'b.txt', Buffer.from('b'));
+        gitService.writeFileRaw(ws, 'A.txt', Buffer.from('a'));
+        gitService.writeFileRaw(ws, 'src/z.ts', Buffer.from('z'));
+        gitService.writeFileRaw(ws, 'src/lib/a.ts', Buffer.from('a'));
+        gitService.writeFileRaw(ws, 'node_modules/x/index.js', Buffer.from('x'));
+        fs.mkdirSync(path.join(gitService.getWorkspacePath(ws), '.git'), { recursive: true });
+
+        const res = await request(app).get(`/git/tree/${ws}`).set(auth(token)).expect(200);
+        const shape = (nodes: any[]): any[] => nodes.map(n => (n.children ? { [n.name]: shape(n.children) } : n.name));
+        expect(shape(res.body)).toEqual([{ src: [{ lib: ['a.ts'] }, 'z.ts'] }, 'A.txt', 'b.txt']);
+        expect(res.body[0].children[1].path).toBe('/src/z.ts');
+    });
+
+    it('stages every change with "add all" and commits it', async () => {
+        const { token } = await createUser();
+        const ws = wsId();
+        await request(app).post('/git/init').set(auth(token)).send({ workspaceId: ws }).expect(200);
+        gitService.writeFileRaw(ws, 'one.txt', Buffer.from('1'));
+        gitService.writeFileRaw(ws, 'dir/two.txt', Buffer.from('2'));
+
+        await request(app).post(`/git/add/${ws}`).set(auth(token)).send({ files: 'all' }).expect(200);
+        const status = await request(app).get(`/git/status/${ws}`).set(auth(token)).expect(200);
+        const staged = status.body.status.map((s: any) => s.filepath ?? s.path ?? s.file).filter(Boolean);
+        expect(staged.join(' ')).toContain('one.txt');
+        expect(staged.join(' ')).toContain('dir/two.txt');
+    });
+});
+
 describe('downloads and uploads', () => {
     it('streams a workspace zip with the same contents as before', async () => {
         const { token } = await createUser();

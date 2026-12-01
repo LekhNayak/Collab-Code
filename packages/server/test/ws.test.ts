@@ -24,11 +24,14 @@ afterAll(async () => {
     await prisma.$disconnect();
 });
 
-// Opens a socket, or reports the HTTP status the upgrade was refused with
+// Opens a socket, or reports the status it was refused with. The server accepts and then closes refused
+// connections with 4000 + the HTTP status, so `status` is that close code minus 4000.
 function connect(path: string): Promise<{ ws?: WebSocket; status?: number }> {
     return new Promise((resolve, reject) => {
         const ws = new WebSocket(`${base}${path}`);
-        ws.once('open', () => resolve({ ws }));
+        // An accepted connection always gets a first message (the document's sync, or the room state)
+        ws.once('message', () => resolve({ ws }));
+        ws.once('close', code => resolve({ status: code >= 4000 ? code - 4000 : code }));
         ws.once('unexpected-response', (_req, res) => resolve({ status: res.statusCode }));
         ws.once('error', err => {
             if (!/Unexpected server response/.test(err.message)) reject(err);

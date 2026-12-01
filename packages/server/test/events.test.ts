@@ -105,13 +105,13 @@ describe('topic access', () => {
         expect(await c.next(f => f.op === 'pong')).toEqual({ op: 'pong' });
     });
 
-    it('refuses an invalid token at the door', async () => {
-        const status = await new Promise<number>(resolve => {
+    it('refuses an invalid token with a close code the browser can read', async () => {
+        const code = await new Promise<number>(resolve => {
             const ws = new WebSocket(`${base}/_/events?mode=events&token=bad`);
-            ws.on('unexpected-response', (_req, res) => resolve(res.statusCode ?? 0));
+            ws.on('close', c => resolve(c));
             ws.on('error', () => {});
         });
-        expect(status).toBe(401);
+        expect(code).toBe(4401);
     });
 });
 
