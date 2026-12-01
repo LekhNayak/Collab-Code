@@ -1,0 +1,167 @@
+# Re-architecture: what's done and what's left
+
+[Back to the README](../README.md)
+
+In December 2026 the project was re-architected for speed and scale, still on free hosting (Vercel, Render free, Neon free, Wandbox), without losing a feature. This page records what changed, how it was checked, and what remains.
+
+**Status:** phases 0 to 6 are done, merged into `main` and deployed. Phase 7 is left, plus a few smaller items below.
+
+| Phase | What | Status |
+|---|---|---|
+| 0 | Safety net: tests, metrics, local database | Done |
+| 1 | Stop the waste: judge, migrations, indexes, limits | Done (keep-warm ping still to switch on) |
+| 2 | Faster client | Done, except one item |
+| 3 | Push instead of polling | Done |
+| 4 | Document server and saving | Done |
+| 5 | Execution: batch judging, browser runs, search, multi-file runs | Done |
+| 6 | Go runner agent | Done (no runner started in production yet) |
+| 7 | Platform upgrades: Node 24, Prisma 7, tini | **Not started** |
+
+Decisions that stay: no Oracle Cloud; Go only for the code runner (the API and real-time server stay TypeScript); a self-hosted Piston, including one behind ngrok, must keep working with nothing but `PISTON_URL`; everything runs on free plans.
+
+## What was done
+
+### Phase 0: safety net
+
+- **Tests.** A vitest and supertest suite against a local Postgres. It now has 80 tests in 9 files, covering the risky parts: WebSocket access, saving, rooms, exams, contests, the judge, execution, files and Git. See [Testing](testing.md).
+- **Local Postgres** in `docker-compose.yml`, so local development no longer shares the production judge queue.
+- **`/internal/metrics`** (token-protected): event-loop lag, memory, sockets by kind, database queries per minute, runs by backend, save times, connected runners.
+- **Manual UI checklist** in [Testing](testing.md), extended in every phase.
+
+### Phase 1: stop the waste
+
+- **The judge makes no database queries while idle**, so Neon can suspend. It claims a submission atomically (`FOR UPDATE SKIP LOCKED`) and sends a heartbeat while judging, and if its claim is lost it stops. Its two timers became on-demand wake-ups. Measured: 0 queries over 40 idle seconds.
+- **Migrations instead of `prisma db push` on every boot.** A GitHub Action applies migrations, then calls Render's deploy hook (`autoDeploy: false`). Migrations are add-only, so the old instance keeps working during a deploy.
+- **Indexes** on the hot queries: submissions, exam logs and sessions, rooms, IDE sessions.
+- **Fairness on Wandbox.** Judging always gets 3 of the 9 runs per minute. Interactive runs have a waiting limit, a run is cancelled when its page closes, and run time excludes the wait.
+- **Room access cache**, which removes about two queries from each file request and each document connection.
+- **Bounded endpoints and memory.** Paged logs and monitors; size caps on code, input, uploads, zips and clones; restores batched by size; streamed downloads.
+- **Correct proctoring counters** under concurrent requests.
+- **Piston that just works**: runtimes are discovered from `/runtimes`, and the ngrok header is always sent.
+
+### Phase 2: faster client
+
+- **Monaco loads after the IDE shell**, with only the languages used, so the page appears before the editor.
+- **Fewer re-renders:**
+  - the cursor position lives in its own store
+  - the panels are memoized
+  - dirty-file dots update only for files that changed
+  - remote cursors are throttled
+- **Assets are cached forever** (they have hashed names), Inter is self-hosted, and a page reloads once if a deploy removed a chunk it needs.
+- **A "server is waking up" banner** while Render's free plan starts, plus fetch timeouts and readable errors.
+- Unused dependencies removed.
+
+### Phase 3: push instead of polling
+
+- **One events WebSocket per tab** (`/_/events`), with topics for the user, a contest, a contest's organizer, and an exam. A message means "reload this". While the socket is down, pages fall back to a slow poll.
+- **Polling removed** from the contest page, the contest and exam monitors, and the collab admin page.
+- Blocks, unblocks and the end of a contest reach open pages immediately.
+
+### Phase 4: document server and saving
+
+- **y-websocket's server replaced by our own trimmed one** (`collab/yws.ts`):
+  - edits are no longer echoed back to their author
+  - read-only is checked on every message
+  - refused connections close with a code the client can read, so it stops retrying
+  - live documents are capped
+- **Saving:**
+  - disk work happens under a lock that has a wait timeout
+  - database writes go through their own queue
+  - a file counts as saved only once Postgres has it
+  - no read-before-write
+- **Shutdown** makes documents read-only, saves everything, then exits.
+- **The file tree is read asynchronously.**
+
+### Phase 5: execution
+
+- **Batch judging on Wandbox.** For Python, C and C++, many tests run in one request: compile once, each test in its own process with exact CPU time. A 10-test problem takes 1 or 2 requests instead of 10. "Run samples" uses one request.
+- **Python and JavaScript run in the browser** in collab rooms (Pyodide and a Web Worker), instantly after the first load. Exams still run on the server, which logs each run.
+- **Multi-file programs.** Files next to the program (imports, data files) go with it, both on the server and in the browser.
+- **Search panel** across the workspace, with match-case and regex.
+
+### Phase 6: Go runner agent
+
+- **`packages/runner`, a Go program you start anywhere with Docker.** It connects out to the API, so it needs no tunnel and no open port, and several runners can share the work.
+- **Every program is sandboxed:**
+  - its own user per slot
+  - no network
+  - its own process and mount namespaces, with its own `/proc`
+  - memory limited with cgroups v2
+  - CPU, process, file and output limits
+- **Judging on runners:** every language, compiled once, exact CPU time and memory, no rate limit. In the end-to-end test, a 12-test submission was judged in about 0.25 s.
+- **One backend per contest.** It's chosen at the contest's first judged submission and then kept. If it goes offline, submissions wait in the queue instead of moving to another backend. The organizer can change it.
+- **Interactive terminal:** output appears as the program prints it, typing reaches `input()`, Ctrl+D ends the input and Ctrl+C stops the program.
+- See [Runners](runner.md).
+
+## How it was checked
+
+- **Server:** 80 automated tests against Postgres, run on every push (CI).
+- **Runner:** Go tests on Linux as root, in CI and locally, with cgroups, without cgroups, and in plain mode. They cover limits, signals, isolation, streaming, typing and cancelling.
+- **End to end:** the real server and the real runner container, 29 checks:
+  - all 9 languages
+  - the time, memory and output limits
+  - isolation: no network, no reading secrets or the runner's token, a fork bomb ends
+  - typing into a program, and stopping it
+  - contest verdicts (AC, TLE, MLE, CE)
+  - reconnecting after a server restart, and refusing a wrong token
+- **In the browser:** the collab flows in a headless browser after phase 4, and your click-through after each phase.
+- **Bugs found this way and fixed before release:**
+  - Node and Java couldn't start under a data-memory limit
+  - signals were ignored because the program ran as PID 1
+  - a job sent right after another finished could be refused as busy
+  - on a machine where the runner isn't containerized, `/proc` listed the machine's processes
+  - concurrent room joins failed
+  - a removed person's page kept reconnecting
+
+## What's left
+
+### To do on your side
+
+- [ ] **Switch on the keep-warm ping.** Have UptimeRobot or cron-job.org request `https://<your-api>/healthz` every 10 minutes. It's safe now that the idle judge makes no queries, so Neon can still suspend. See [Deployment](deployment.md).
+- [ ] **Start a runner** to judge contests on your own machine and get the interactive terminal in production:
+  1. run `runner token`
+  2. put the hash in `RUNNER_TOKENS` on Render
+  3. `docker run --privileged ...` with `RUNNER_SERVER` and `RUNNER_TOKEN`
+
+  See [Runners](runner.md).
+- [ ] **Point local `packages/server/.env` back at the local database** (`postgresql://colab:colab@localhost:5432/colab`) after using Neon for the migration.
+- [ ] **Check that `JWT_SECRET` on Render is a long random string.**
+- [ ] If a screenshot of `.env` was shared anywhere, **reset the Neon password** and update the GitHub secret and Render.
+
+### Phase 7: platform upgrades (not started)
+
+- **Node 24** (from Node 20) in the server's Docker image. This also gives per-thread CPU time for SQL time limits.
+- **Prisma 7** with the `pg` adapter (no Rust query engine) for lower memory and a faster cold start, keeping CommonJS output.
+- **tini** as the container's init process.
+- Measure memory (RSS) before and after on `/internal/metrics`.
+
+### Smaller items not done
+
+| Item | Why it's not done yet |
+|---|---|
+| `GET /workspaces/:id/bootstrap` (access, tree, session and extensions in one request) | Opening a room still makes several requests. Worth doing. |
+| File-tree cache and ETag | The tree is read asynchronously, but from disk on every request. |
+| Load-test script (`test/load`: many typing clients plus contest submitters) | Needed to measure the gains under load rather than estimate them. |
+| `packages/shared` holding the events protocol types | Each side still has its own copy of these types. |
+| Document update log (`DocUpdate` table) | Deliberately gated: build it only if the metrics show saving costs too much CPU or Neon storage. |
+| Contest "Run samples" and SQL in the browser | Deliberately skipped: samples should behave exactly like the judge, and they're one request now. |
+| ripgrep for search | The Node search is fast enough at these workspace sizes. |
+| Publishing the runner image (multi-arch, to a registry) | It's built from source for now. |
+| Proctoring event batching | Low value after push events. |
+
+### Later, when there's budget
+
+- **Several API instances:** a persistent disk (so Git history survives restarts), workspaces split across instances, events shared through Postgres `LISTEN/NOTIFY` or Redis.
+- **A Rust (`yrs`) document server**, only if measurements show per-document CPU is the limit.
+- **More runners for bigger contests.** No code change is needed: start more.
+
+## Where the work is
+
+- **Branch:** `perf/rearchitecture`, which is the same as `main` now.
+- **Plan:** the phased plan this followed, with the reasoning for each decision.
+- **Guides:**
+  - [Architecture](architecture.md)
+  - [Code execution](code-execution.md)
+  - [Runners](runner.md)
+  - [Deployment](deployment.md)
+  - [Testing](testing.md)
