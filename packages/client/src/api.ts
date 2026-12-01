@@ -19,8 +19,27 @@ const fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
         }
     }
 
-    return response;
+    return readableErrors(response);
 };
+
+// Callers read errors with `(await res.json()).error`. A failure that didn't come from the API itself (the
+// platform's page while the free-plan server starts, a proxy error) is HTML, and parsing it would throw a
+// SyntaxError instead of telling the user anything. Turn those into the same { error } shape.
+async function readableErrors(response: Response): Promise<Response> {
+    if (response.status < 400 || (response.headers.get('content-type') ?? '').includes('application/json')) return response;
+    const text = await response.text().catch(() => '');
+    const starting = response.status === 502 || response.status === 503 || response.status === 504;
+    const error = starting
+        ? 'The server is starting up. Try again in a moment.'
+        : /^\s*</.test(text) || !text.trim()
+            ? `Request failed (${response.status})`
+            : text.trim().slice(0, 300);
+    return new Response(JSON.stringify({ error }), {
+        status: response.status,
+        statusText: response.statusText,
+        headers: { 'Content-Type': 'application/json' },
+    });
+}
 
 // Authenticated fetch for API modules other than this one (e.g. contestApi.ts)
 export const apiFetch = fetch;
@@ -343,9 +362,12 @@ export async function createSession(name: string, roomId: string, workspaceId: s
     return res.json();
 }
 
-export async function getSessions(owner?: string): Promise<SessionInfo[]> {
-    const url = owner ? `${API_BASE}/sessions?owner=${encodeURIComponent(owner)}` : `${API_BASE}/sessions`;
-    const res = await fetch(url);
+export async function getSessions(owner?: string, roomId?: string): Promise<SessionInfo[]> {
+    const query = new URLSearchParams();
+    if (owner) query.set('owner', owner);
+    if (roomId) query.set('roomId', roomId);
+    const qs = query.toString();
+    const res = await fetch(`${API_BASE}/sessions${qs ? `?${qs}` : ''}`);
     if (!res.ok) throw new Error((await res.json()).error);
     return res.json();
 }

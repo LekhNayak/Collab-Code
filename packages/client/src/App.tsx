@@ -13,6 +13,7 @@ import { ThemeProvider } from './contexts/ThemeContext';
 import { MotionConfig } from 'framer-motion';
 import SkipLink from './components/ui/SkipLink';
 import RouteA11y from './components/RouteA11y';
+import ServerWakeBanner from './components/ServerWakeBanner';
 
 // The editor pages pull in Monaco (several MB), so they load on demand
 const IDELayout = lazy(() => import('./components/IDELayout'));
@@ -36,6 +37,7 @@ function App() {
       <Router>
         <SkipLink />
         <RouteA11y />
+        <ServerWakeBanner />
         <Suspense fallback={<div role="status" className="flex h-full items-center justify-center bg-canvas text-sm text-fg-3">Loading…</div>}>
         <Routes>
           <Route path="/login" element={<Login />} />
