@@ -1,12 +1,22 @@
 // Execution backends:
-//  - Piston (self-hosted) when PISTON_URL is set, e.g. the docker-compose instance at http://localhost:2000/api/v2
+//  - Piston (self-hosted) when PISTON_URL is set, e.g. the docker-compose instance at http://localhost:2000/api/v2,
+//    or one exposed through a tunnel such as ngrok. Installed runtimes are discovered from /runtimes, so any
+//    Piston with the usual language packages works without matching versions here.
 //  - Wandbox (https://wandbox.org, free, no key) otherwise. The public emkc.org Piston API is whitelist-only.
+import { metrics } from '../metrics';
+
 const PISTON_URL = process.env.PISTON_URL?.replace(/\/$/, '');
 const WANDBOX_URL = (process.env.WANDBOX_URL || 'https://wandbox.org/api').replace(/\/$/, '');
 const EXECUTION_TIMEOUT_MS = 30_000;
 console.log(`[Execution] Backend: ${PISTON_URL ? `Piston (${PISTON_URL})` : `Wandbox (${WANDBOX_URL})`}`);
 
+// Interactive runs: what a user may send, and how much output comes back
+export const MAX_CODE_CHARS = 256 * 1024;
+export const MAX_STDIN_CHARS = 1024 * 1024;
+const MAX_INTERACTIVE_OUTPUT = 1024 * 1024;
+
 interface LangConfig {
+    // Piston language name, and the version to ask for when the host's runtime list can't be read
     piston: { language: string; version: string };
     // Wandbox language name as listed in /list.json, plus a fallback compiler if the list can't be fetched,
     // and roughly how long Wandbox takes to compile it (judging can't separate compile time from run time there)
@@ -40,6 +50,7 @@ export interface ExecutionRequest {
     language: string;
     stdin?: string;
     args?: string[];
+    signal?: AbortSignal; // e.g. the HTTP client went away: stop waiting for a Wandbox slot
 }
 
 export interface ExecutionResult {
@@ -49,7 +60,7 @@ export interface ExecutionResult {
     stderr?: string;
     exitCode?: number;
     error?: string;
-    executionTime?: number;
+    executionTime?: number; // the run itself, not the wait for a free slot
 }
 
 const resultStore = new Map<string, ExecutionResult>();
@@ -69,53 +80,158 @@ export function getExecutionResult(jobId: string): ExecutionResult | undefined {
     return resultStore.get(jobId);
 }
 
-export async function executeDirectly(request: ExecutionRequest): Promise<ExecutionResult> {
-    const langConfig = LANG_MAP[request.language.toLowerCase()];
-    if (!langConfig) {
-        return {
-            jobId: 'direct',
-            status: 'failed',
-            error: `Unsupported language: ${request.language}. Supported: ${Object.keys(LANG_MAP).join(', ')}`,
-        };
+const capOutput = (text: string) =>
+    text.length <= MAX_INTERACTIVE_OUTPUT
+        ? text
+        : `${text.slice(0, MAX_INTERACTIVE_OUTPUT)}\n… output truncated (${text.length - MAX_INTERACTIVE_OUTPUT} more characters)`;
+
+// The reason an interactive run can't start, or null
+export function validateExecution(request: Pick<ExecutionRequest, 'code' | 'language' | 'stdin'>): string | null {
+    if (!LANG_MAP[String(request.language).toLowerCase()]) {
+        return `Unsupported language: ${request.language}. Supported: ${Object.keys(LANG_MAP).join(', ')}`;
     }
+    if (typeof request.code !== 'string' || request.code.length > MAX_CODE_CHARS) return `Code is too large to run (limit ${MAX_CODE_CHARS / 1024} KB)`;
+    if (request.stdin != null && (typeof request.stdin !== 'string' || request.stdin.length > MAX_STDIN_CHARS)) {
+        return `Input is too large (limit ${MAX_STDIN_CHARS / 1024 / 1024} MB)`;
+    }
+    return null;
+}
 
-    const startTime = Date.now();
+export async function executeDirectly(request: ExecutionRequest): Promise<ExecutionResult> {
+    const invalid = validateExecution(request);
+    if (invalid) return { jobId: 'direct', status: 'failed', error: invalid };
+    const langConfig = LANG_MAP[request.language.toLowerCase()];
 
+    const started = { at: Date.now() };
     try {
         const result = PISTON_URL
-            ? await runOnPiston(langConfig, request)
-            : await runOnWandbox(langConfig, request);
-        return { ...result, jobId: 'direct', executionTime: Date.now() - startTime };
+            ? await runOnPiston(langConfig, request, started)
+            : await runOnWandbox(langConfig, request, started);
+        metrics.execution(`${PISTON_URL ? 'piston' : 'wandbox'}:interactive`);
+        return {
+            ...result,
+            stdout: result.stdout !== undefined ? capOutput(result.stdout) : undefined,
+            stderr: result.stderr !== undefined ? capOutput(result.stderr) : undefined,
+            jobId: 'direct',
+            executionTime: Date.now() - started.at,
+        };
     } catch (error: any) {
         return {
             jobId: 'direct',
             status: 'failed',
-            error: error.name === 'TimeoutError' ? 'Execution timed out' : error.message,
-            executionTime: Date.now() - startTime,
+            error: error instanceof GateFullError ? error.message
+                : error.name === 'AbortError' ? 'Execution cancelled'
+                : error.name === 'TimeoutError' ? 'Execution timed out'
+                : error.message,
+            executionTime: Date.now() - started.at,
         };
     }
 }
 
 type BackendResult = Omit<ExecutionResult, 'jobId' | 'executionTime'>;
 
-async function runOnPiston(langConfig: LangConfig, request: ExecutionRequest): Promise<BackendResult> {
+// ─── Piston ─────────────────────────────────────────────────────────────────
+
+// Extra request headers for the Piston host, e.g. a tunnel's bypass header or an auth header in front of it:
+// PISTON_HEADERS='{"Authorization":"Bearer x"}' or PISTON_HEADERS='bypass-tunnel-reminder: 1; X-Key: y'
+export function parseHeaderList(raw: string | undefined): Record<string, string> {
+    if (!raw?.trim()) return {};
+    try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            return Object.fromEntries(Object.entries(parsed).map(([k, v]) => [k, String(v)]));
+        }
+    } catch {
+        // not JSON: "Name: value; Other: value"
+    }
+    const headers: Record<string, string> = {};
+    for (const part of raw.split(/[;\n]/)) {
+        const colon = part.indexOf(':');
+        if (colon <= 0) continue;
+        const name = part.slice(0, colon).trim();
+        if (name) headers[name] = part.slice(colon + 1).trim();
+    }
+    return headers;
+}
+
+// ngrok's free plan answers API calls with an HTML warning page unless this header is present; other hosts
+// ignore it. Sent always, so a Piston behind ngrok works with nothing but PISTON_URL.
+const PISTON_HEADERS: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'ngrok-skip-browser-warning': '1',
+    ...parseHeaderList(process.env.PISTON_HEADERS),
+};
+// Piston rejects compile limits above its own maximum (PISTON_COMPILE_TIMEOUT on the host, default 10s)
+const PISTON_COMPILE_TIMEOUT_MS = Number(process.env.PISTON_COMPILE_TIMEOUT_MS) || 10_000;
+
+interface PistonRuntime { language: string; version: string; aliases?: string[] }
+
+const compareVersions = (a: string, b: string) => {
+    const pa = a.split(/[.+-]/).map(n => parseInt(n, 10) || 0);
+    const pb = b.split(/[.+-]/).map(n => parseInt(n, 10) || 0);
+    for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+        const d = (pa[i] ?? 0) - (pb[i] ?? 0);
+        if (d !== 0) return d;
+    }
+    return 0;
+};
+
+let pistonRuntimes: Promise<PistonRuntime[]> | null = null;
+
+function getPistonRuntimes(): Promise<PistonRuntime[]> {
+    if (!pistonRuntimes) {
+        pistonRuntimes = fetch(`${PISTON_URL}/runtimes`, { headers: PISTON_HEADERS, signal: AbortSignal.timeout(10_000) })
+            .then(async r => {
+                if (!r.ok) throw new Error(`Piston runtimes error (${r.status})`);
+                const list = await r.json();
+                if (!Array.isArray(list)) throw new Error('Piston returned an unexpected runtime list');
+                return list as PistonRuntime[];
+            })
+            .catch(err => {
+                console.warn('[Execution] Could not load Piston runtimes, using pinned versions:', err.message);
+                pistonRuntimes = null; // retry on the next request
+                return [];
+            });
+    }
+    return pistonRuntimes;
+}
+
+// The newest installed runtime for the language, or the pinned version if the host's list is unavailable
+export function pickPistonRuntime(runtimes: PistonRuntime[], wanted: { language: string; version: string }) {
+    const matches = runtimes.filter(r => r.language === wanted.language || r.aliases?.includes(wanted.language));
+    if (!matches.length) return wanted;
+    const best = matches.sort((a, b) => compareVersions(b.version, a.version))[0];
+    return { language: best.language, version: best.version };
+}
+
+async function pistonExecute(langConfig: LangConfig, body: Record<string, unknown>, signal: AbortSignal) {
+    const target = pickPistonRuntime(await getPistonRuntimes(), langConfig.piston);
     const response = await fetch(`${PISTON_URL}/execute`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: AbortSignal.timeout(EXECUTION_TIMEOUT_MS),
-        body: JSON.stringify({
-            language: langConfig.piston.language,
-            version: langConfig.piston.version,
-            files: [{ content: request.code }],
-            stdin: request.stdin || '',
-            args: request.args || [],
-            run_timeout: 3000,
-            compile_timeout: 3000,
-        }),
+        headers: PISTON_HEADERS,
+        signal,
+        body: JSON.stringify({ language: target.language, version: target.version, ...body }),
     });
+    // The host's packages changed since we read the list: read it again next time
+    if (response.status === 400) pistonRuntimes = null;
+    return response;
+}
+
+const withTimeout = (ms: number, signal?: AbortSignal) =>
+    signal ? AbortSignal.any([AbortSignal.timeout(ms), signal]) : AbortSignal.timeout(ms);
+
+async function runOnPiston(langConfig: LangConfig, request: ExecutionRequest, started: { at: number }): Promise<BackendResult> {
+    started.at = Date.now();
+    const response = await pistonExecute(langConfig, {
+        files: [{ content: request.code }],
+        stdin: request.stdin || '',
+        args: request.args || [],
+        run_timeout: PISTON_MAX_RUN_MS,
+        compile_timeout: PISTON_COMPILE_TIMEOUT_MS,
+    }, withTimeout(EXECUTION_TIMEOUT_MS, request.signal));
 
     if (!response.ok) {
-        const text = await response.text();
+        const text = (await response.text()).slice(0, 500);
         return { status: 'failed', error: `Piston API error (${response.status}): ${text}` };
     }
 
@@ -128,21 +244,61 @@ async function runOnPiston(langConfig: LangConfig, request: ExecutionRequest): P
     };
 }
 
+// ─── Wandbox ────────────────────────────────────────────────────────────────
+
 // The public Wandbox API accepts about 10 requests per minute per IP and answers 429 beyond that, and every
 // user of this server shares one IP. Pace our own requests so they wait in line instead of failing.
-// Lower priority numbers go first (interactive runs before judging).
+// Lower priority numbers go first (interactive runs before judging), except that judging is guaranteed a
+// share of each minute whenever it is waiting, so a busy room can't stall a contest's queue.
 const WANDBOX_RATE_PER_MIN = Number(process.env.WANDBOX_RATE_PER_MIN) || 9;
+const JUDGE_RESERVED_PER_MIN = Number(process.env.WANDBOX_JUDGE_RESERVED_PER_MIN) || 3;
+// Interactive runs beyond this many waiting are refused instead of queuing for minutes
+const MAX_INTERACTIVE_WAITING = Number(process.env.WANDBOX_MAX_WAITING) || 30;
 
-class RateGate {
-    private sent: number[] = [];
-    private waiting: Array<{ priority: number; resolve: () => void }> = [];
+export class GateFullError extends Error {
+    constructor() {
+        super('The code runner is busy right now. Try again in a minute.');
+    }
+}
+
+const abortError = () => Object.assign(new Error('The run was cancelled'), { name: 'AbortError' });
+
+interface Waiter {
+    priority: number;
+    resolve: () => void;
+    reject: (err: Error) => void;
+    signal?: AbortSignal;
+    onAbort?: () => void;
+}
+
+export class RateGate {
+    private sent: Array<{ at: number; priority: number }> = [];
+    private waiting: Waiter[] = [];
     private timer: NodeJS.Timeout | null = null;
 
-    constructor(private readonly perMinute: number) {}
+    constructor(
+        private readonly perMinute: number,
+        private readonly judgeReserved = 0,
+        private readonly maxInteractiveWaiting = Infinity,
+        private readonly now: () => number = Date.now,
+    ) {}
 
-    acquire(priority: number): Promise<void> {
-        return new Promise(resolve => {
-            this.waiting.push({ priority, resolve });
+    acquire(priority: number, signal?: AbortSignal): Promise<void> {
+        if (signal?.aborted) return Promise.reject(abortError());
+        if (priority === 0 && this.waiting.filter(w => w.priority === 0).length >= this.maxInteractiveWaiting) {
+            return Promise.reject(new GateFullError());
+        }
+        return new Promise((resolve, reject) => {
+            const waiter: Waiter = { priority, resolve, reject, signal };
+            if (signal) {
+                waiter.onAbort = () => {
+                    const i = this.waiting.indexOf(waiter);
+                    if (i >= 0) this.waiting.splice(i, 1);
+                    reject(abortError());
+                };
+                signal.addEventListener('abort', waiter.onAbort, { once: true });
+            }
+            this.waiting.push(waiter);
             this.waiting.sort((a, b) => a.priority - b.priority); // stable: FIFO within a priority
             this.drain();
         });
@@ -150,8 +306,8 @@ class RateGate {
 
     // After a 429, treat the current minute as used up
     saturate() {
-        const now = Date.now();
-        while (this.sent.length < this.perMinute) this.sent.push(now);
+        const now = this.now();
+        while (this.sent.length < this.perMinute) this.sent.push({ at: now, priority: -1 });
         this.drain();
     }
 
@@ -159,24 +315,36 @@ class RateGate {
         return this.waiting.length;
     }
 
+    private next(): Waiter {
+        const judgeSent = this.sent.filter(s => s.priority > 0).length;
+        if (judgeSent < this.judgeReserved) {
+            const i = this.waiting.findIndex(w => w.priority > 0);
+            if (i >= 0) return this.waiting.splice(i, 1)[0];
+        }
+        return this.waiting.shift()!;
+    }
+
     private drain() {
-        const now = Date.now();
-        this.sent = this.sent.filter(t => now - t < 60_000);
+        const now = this.now();
+        this.sent = this.sent.filter(s => now - s.at < 60_000);
         while (this.waiting.length > 0 && this.sent.length < this.perMinute) {
-            this.sent.push(now);
-            this.waiting.shift()!.resolve();
+            const waiter = this.next();
+            this.sent.push({ at: now, priority: waiter.priority });
+            if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener('abort', waiter.onAbort);
+            waiter.resolve();
         }
         if (this.waiting.length > 0 && !this.timer) {
-            const wait = 60_000 - (now - Math.min(...this.sent)) + 50;
+            const wait = 60_000 - (now - Math.min(...this.sent.map(s => s.at))) + 50;
             this.timer = setTimeout(() => {
                 this.timer = null;
                 this.drain();
             }, wait);
+            this.timer.unref?.();
         }
     }
 }
 
-const wandboxGate = new RateGate(WANDBOX_RATE_PER_MIN);
+const wandboxGate = new RateGate(WANDBOX_RATE_PER_MIN, JUDGE_RESERVED_PER_MIN, MAX_INTERACTIVE_WAITING);
 export const executionBacklog = () => (PISTON_URL ? 0 : wandboxGate.queued);
 
 // Wandbox renames compilers as versions change, so resolve the newest stable one per language from its list
@@ -207,19 +375,21 @@ function getWandboxCompilers(): Promise<Map<string, string>> {
     return wandboxCompilers;
 }
 
-async function runOnWandbox(langConfig: LangConfig, request: ExecutionRequest): Promise<BackendResult> {
+// Wandbox saves Java source as prog.java, so a top-level `public class` fails to compile
+const forWandbox = (langConfig: LangConfig, code: string) =>
+    langConfig === JAVA ? code.replace(/(^|\n)(\s*)public\s+((?:final\s+|abstract\s+)*class\s)/, '$1$2$3') : code;
+
+async function runOnWandbox(langConfig: LangConfig, request: ExecutionRequest, started: { at: number }): Promise<BackendResult> {
     const compilers = await getWandboxCompilers();
     const compiler = compilers.get(langConfig.wandbox.language) || langConfig.wandbox.fallback;
+    const code = forWandbox(langConfig, request.code);
 
-    let code = request.code;
-    // Wandbox saves Java source as prog.java, so a top-level `public class` fails to compile
-    if (langConfig === JAVA) code = code.replace(/(^|\n)(\s*)public\s+((?:final\s+|abstract\s+)*class\s)/, '$1$2$3');
-
-    await wandboxGate.acquire(0);
+    await wandboxGate.acquire(0, request.signal);
+    started.at = Date.now(); // time the run, not the wait for a free slot
     const response = await fetch(`${WANDBOX_URL}/compile.json`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        signal: AbortSignal.timeout(EXECUTION_TIMEOUT_MS),
+        signal: withTimeout(EXECUTION_TIMEOUT_MS, request.signal),
         body: JSON.stringify({
             compiler,
             code,
@@ -230,7 +400,7 @@ async function runOnWandbox(langConfig: LangConfig, request: ExecutionRequest): 
 
     if (!response.ok) {
         if (response.status === 429) wandboxGate.saturate();
-        const text = await response.text();
+        const text = (await response.text()).slice(0, 500);
         return { status: 'failed', error: `Wandbox API error (${response.status}): ${text}` };
     }
 
@@ -255,7 +425,6 @@ export const judgeBackend: 'piston' | 'wandbox' = PISTON_URL ? 'piston' : 'wandb
 // Piston rejects limits above its configured maximum (PISTON_RUN_TIMEOUT on the Piston host, default 3s)
 export const PISTON_MAX_RUN_MS = Number(process.env.PISTON_MAX_RUN_MS) || 3000;
 const WANDBOX_OVERHEAD_MS = Number(process.env.WANDBOX_OVERHEAD_MS) || 4000;
-const PISTON_COMPILE_TIMEOUT_MS = 10_000;
 // Program output larger than this is treated as "output limit exceeded"
 const MAX_JUDGE_OUTPUT = 4 * 1024 * 1024;
 
@@ -268,6 +437,7 @@ export interface JudgeRequest {
     timeLimitMs: number;
     memoryLimitMb?: number | null;
     priority?: number;    // Wandbox queue order: 0 = interactive run (default), 1 = judging
+    signal?: AbortSignal; // the judge lost its claim, or the HTTP client went away
 }
 
 export interface JudgeRun {
@@ -292,10 +462,18 @@ export async function runForJudge(request: JudgeRequest): Promise<JudgeRun> {
         return { kind: 'ie', stdout: '', stderr: '', timeMs: 0, timeExact: false, message: `Unsupported language: ${request.language}` };
     }
     try {
-        return PISTON_URL
+        const run = PISTON_URL
             ? await judgeOnPiston(langConfig, request, startTime)
             : await judgeOnWandbox(langConfig, request);
+        metrics.execution(`${judgeBackend}:${(request.priority ?? 0) > 0 ? 'judge' : 'samples'}`);
+        return run;
     } catch (error: any) {
+        if (error instanceof GateFullError) {
+            return { kind: 'ie', stdout: '', stderr: '', timeMs: 0, timeExact: false, retryable: false, message: error.message };
+        }
+        if (request.signal?.aborted) {
+            return { kind: 'ie', stdout: '', stderr: '', timeMs: Date.now() - startTime, timeExact: false, retryable: false, message: 'cancelled' };
+        }
         // Network failure or our 30s safety timeout on Piston: the backend is unavailable, not the program's fault
         return { kind: 'ie', stdout: '', stderr: '', timeMs: Date.now() - startTime, timeExact: false, retryable: true, message: error.message };
     }
@@ -317,23 +495,16 @@ async function readJudgeResponse(response: Response, startTime: number): Promise
 
 async function judgeOnPiston(langConfig: LangConfig, request: JudgeRequest, startTime: number): Promise<JudgeRun> {
     const runMs = Math.min(request.timeLimitMs, PISTON_MAX_RUN_MS);
-    const response = await fetch(`${PISTON_URL}/execute`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: AbortSignal.timeout(EXECUTION_TIMEOUT_MS),
-        body: JSON.stringify({
-            language: langConfig.piston.language,
-            version: langConfig.piston.version,
-            files: [{ content: request.code }],
-            stdin: request.stdin,
-            args: [],
-            run_timeout: runMs,
-            run_cpu_time: runMs,
-            compile_timeout: PISTON_COMPILE_TIMEOUT_MS,
-            compile_cpu_time: PISTON_COMPILE_TIMEOUT_MS,
-            ...(request.memoryLimitMb ? { run_memory_limit: request.memoryLimitMb * 1024 * 1024 } : {}),
-        }),
-    });
+    const response = await pistonExecute(langConfig, {
+        files: [{ content: request.code }],
+        stdin: request.stdin,
+        args: [],
+        run_timeout: runMs,
+        run_cpu_time: runMs,
+        compile_timeout: PISTON_COMPILE_TIMEOUT_MS,
+        compile_cpu_time: PISTON_COMPILE_TIMEOUT_MS,
+        ...(request.memoryLimitMb ? { run_memory_limit: request.memoryLimitMb * 1024 * 1024 } : {}),
+    }, withTimeout(EXECUTION_TIMEOUT_MS, request.signal));
     const { data, failure } = await readJudgeResponse(response, startTime);
     if (failure) return failure;
 
@@ -369,12 +540,9 @@ async function judgeOnPiston(langConfig: LangConfig, request: JudgeRequest, star
 async function judgeOnWandbox(langConfig: LangConfig, request: JudgeRequest): Promise<JudgeRun> {
     const compilers = await getWandboxCompilers();
     const compiler = compilers.get(langConfig.wandbox.language) || langConfig.wandbox.fallback;
+    const code = forWandbox(langConfig, request.code);
 
-    let code = request.code;
-    // Wandbox saves Java source as prog.java, so a top-level `public class` fails to compile
-    if (langConfig === JAVA) code = code.replace(/(^|\n)(\s*)public\s+((?:final\s+|abstract\s+)*class\s)/, '$1$2$3');
-
-    await wandboxGate.acquire(request.priority ?? 0);
+    await wandboxGate.acquire(request.priority ?? 0, request.signal);
     // Time the run itself, not the wait for a free Wandbox slot
     const startTime = Date.now();
     let response: Response;
@@ -382,12 +550,12 @@ async function judgeOnWandbox(langConfig: LangConfig, request: JudgeRequest): Pr
         response = await fetch(`${WANDBOX_URL}/compile.json`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            signal: AbortSignal.timeout(request.timeLimitMs + langConfig.wandbox.compileMs + WANDBOX_OVERHEAD_MS),
+            signal: withTimeout(request.timeLimitMs + langConfig.wandbox.compileMs + WANDBOX_OVERHEAD_MS, request.signal),
             body: JSON.stringify({ compiler, code, stdin: request.stdin }),
         });
     } catch (error: any) {
         // Our own cut-off at the time limit (Wandbox can't enforce one)
-        if (error.name === 'TimeoutError' || error.name === 'AbortError') {
+        if (!request.signal?.aborted && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
             return { kind: 'tle', stdout: '', stderr: '', timeMs: Date.now() - startTime, timeExact: false };
         }
         throw error;
