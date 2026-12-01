@@ -318,7 +318,14 @@ export async function joinRoom(roomId: string, user: { id: string; name: string 
 
     const member = room.members.find(m => m.userId === user.id);
     if (!member) {
-        await prisma.collabMember.create({ data: { roomId, userId: user.id, username: name, role: room.defaultRole, status: 'PENDING' } });
+        // Two joins at once (a page opened twice, React's development double effects) both see "not a member
+        // yet"; the second finds the request the first one filed. (Prisma's upsert reads then inserts for this
+        // composite key, so it races the same way: a unique-key conflict is the reliable signal.)
+        await prisma.collabMember
+            .create({ data: { roomId, userId: user.id, username: name, role: room.defaultRole, status: 'PENDING' } })
+            .catch(err => {
+                if (err?.code !== 'P2002') throw err;
+            });
     } else if (member.status === 'KICKED') {
         // Removed people must ask again, and come back with whatever newcomers get now
         await prisma.collabMember.update({

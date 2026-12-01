@@ -61,6 +61,21 @@ describe('room access cache', () => {
         expect(await mayListen(id, 'guest-2')).toBe(true);
     });
 
+    it('files one request when someone joins twice at once', async () => {
+        const id = roomId();
+        await createRoom(id, { id: 'owner-4', name: 'Owner' }, 'WRITE');
+        // several rounds: the race depends on timing
+        for (let round = 0; round < 5; round++) {
+            const states = await Promise.all([
+                joinRoom(id, { id: `twice-${round}`, name: 'Twice' }),
+                joinRoom(id, { id: `twice-${round}`, name: 'Twice' }),
+                joinRoom(id, { id: `twice-${round}`, name: 'Twice' }),
+            ]);
+            expect(states.map(s => s.me.status)).toEqual(['PENDING', 'PENDING', 'PENDING']);
+        }
+        expect(await prisma.collabMember.count({ where: { roomId: id, userId: { startsWith: 'twice-' } } })).toBe(5);
+    });
+
     it('doesn\'t remember "no such room" once someone creates it', async () => {
         const id = roomId();
         expect(await documentAccess(id, 'x')).toBeNull(); // open: nobody set it up
