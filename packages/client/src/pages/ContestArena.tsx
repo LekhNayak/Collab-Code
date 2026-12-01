@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useVisibleInterval } from '../hooks/useVisibleInterval';
+import { useEventTopic } from '../events';
 import { useNavigate, useParams } from 'react-router-dom';
 import type * as Y from 'yjs';
 import {
@@ -35,7 +36,9 @@ export default function ContestArena() {
     const [clockOffset, setClockOffset] = useState(0);
     const [joining, setJoining] = useState(false);
 
+    const lastLoad = useRef(0);
     const load = useCallback(async () => {
+        lastLoad.current = Date.now();
         try {
             const next = await contestApi.resolve(code);
             setInfo(next);
@@ -45,12 +48,26 @@ export default function ContestArena() {
             setError(errorMessage(err));
         }
     }, [code]);
+    // After a (re)connect, reload unless we just did
+    const reloadIfStale = useCallback(() => {
+        if (Date.now() - lastLoad.current > 2000) void load();
+    }, [load]);
 
-    // Contest state (phase, end time, our status) refreshes every 15 seconds while the page is visible
     useEffect(() => {
         load();
     }, [load]);
-    useVisibleInterval(load, 15_000);
+
+    // Contest state (phase, end time, our status) is pushed: the server says when the contest changes or when
+    // we're blocked or unblocked. Only while that isn't available (connecting, older server) poll every 15 s.
+    const contestTopic = info && (info.isOwner || info.participant) ? `contest:${info.contest.id}` : null;
+    const contestLive = useEventTopic(contestTopic, data => {
+        if (data?.type === 'contest') void load();
+    }, reloadIfStale);
+    const contestId = info?.contest.id;
+    useEventTopic(info ? 'user' : null, data => {
+        if (data?.type === 'contest-status' && data.contestId === contestId) void load();
+    });
+    useVisibleInterval(load, 15_000, !contestLive);
 
     // Reload right when the contest starts or ends; the small random delay spreads out the load
     useEffect(() => {
@@ -309,7 +326,20 @@ function Arena({ info, offsetMs, onReload }: { info: ResolveResponse; offsetMs: 
     const [openedPaths, setOpenedPaths] = useState<string[]>([]);
     if (ytext && path && !openedPaths.includes(path)) setOpenedPaths([...openedPaths, path]);
 
-    // Poll the submission being judged until it finishes
+    // The submission being judged. The server tells us each time it moves (claimed, a test done, finished) and
+    // we reload it then. While it waits in the queue we still look every 5 s, for its place in line. Without the
+    // events connection, fall back to asking every second as before.
+    const activeId = useRef(activeSubmissionId);
+    useEffect(() => {
+        activeId.current = activeSubmissionId;
+    }, [activeSubmissionId]);
+    const [pokes, setPokes] = useState(0); // bumped by notifications: reload the active submission
+    const submissionsLive = useEventTopic('user', data => {
+        if (data?.type !== 'submission' || data.contestId !== contest.id) return;
+        if (data.id === activeId.current) setPokes(n => n + 1);
+        else if (data.status === 'DONE' || data.status === 'ERROR') refreshSubmissions(); // e.g. a rejudge finished
+    }, () => setPokes(n => n + 1));
+
     useEffect(() => {
         if (!activeSubmissionId) return;
         let stopped = false;
@@ -319,8 +349,10 @@ function Arena({ info, offsetMs, onReload }: { info: ResolveResponse; offsetMs: 
                 const submission = await contestApi.submission(contest.id, activeSubmissionId);
                 if (stopped) return;
                 setActiveSubmission(submission);
-                if (submission.status === 'QUEUED' || submission.status === 'RUNNING') {
-                    timer = setTimeout(poll, 1000);
+                if (submission.status === 'QUEUED') {
+                    timer = setTimeout(poll, submissionsLive ? 5000 : 1000);
+                } else if (submission.status === 'RUNNING') {
+                    if (!submissionsLive) timer = setTimeout(poll, 1000);
                 } else {
                     refreshSubmissions();
                 }
@@ -333,16 +365,19 @@ function Arena({ info, offsetMs, onReload }: { info: ResolveResponse; offsetMs: 
             stopped = true;
             clearTimeout(timer);
         };
-    }, [activeSubmissionId, contest.id, refreshSubmissions]);
+    }, [activeSubmissionId, contest.id, refreshSubmissions, submissionsLive, pokes]);
 
-    // Leaderboard drawer: refresh while open
+    // Leaderboard drawer: reloads when the server says the standings changed (polls only without that)
     const fetchBoard = useCallback(() => {
         contestApi.leaderboard(contest.id).then(setBoard).catch(() => {});
     }, [contest.id]);
     useEffect(() => {
         if (showBoard) fetchBoard();
     }, [showBoard, fetchBoard]);
-    useVisibleInterval(fetchBoard, 15_000, showBoard);
+    const boardLive = useEventTopic(showBoard ? `contest:${contest.id}` : null, data => {
+        if (data?.type === 'leaderboard') fetchBoard();
+    });
+    useVisibleInterval(fetchBoard, 15_000, showBoard && !boardLive);
 
     // Proctoring (organizer-enabled), only for participants while the contest is live
     const proctoring = useProctoring({

@@ -1,8 +1,33 @@
 import { Router, Request, Response } from 'express';
 import { enqueueExecution, getExecutionResult, executeDirectly } from '../services/executionService';
 import { executionLimiter } from '../middleware/rateLimiter';
+import { companionFiles, supportsCompanions } from '../services/execution/companions';
+import { isValidWorkspaceId } from '../services/WorkspaceStore';
+import { canAccessWorkspace } from '../collab/workspace';
+import { filesAccessError } from '../collab/rooms';
 
 const router = Router();
+
+// The files next to the one being run (multi-file programs), when the request says which workspace file it is
+// and the person may read that workspace. Any problem: run the file on its own, as before.
+export async function companionsFor(req: Request, from: 'body' | 'query' = 'body'): Promise<Array<{ file: string; code: string }> | undefined> {
+    return companionsForParams((from === 'body' ? req.body : req.query) ?? {}, (req as any).user?.id);
+}
+
+export async function companionsForParams(
+    params: { workspaceId?: unknown; path?: unknown; language?: unknown }, userId: string | undefined,
+): Promise<Array<{ file: string; code: string }> | undefined> {
+    const { workspaceId, path: filePath, language } = params;
+    if (typeof workspaceId !== 'string' || typeof filePath !== 'string' || typeof language !== 'string') return undefined;
+    if (!supportsCompanions(language) || !isValidWorkspaceId(workspaceId) || !canAccessWorkspace(workspaceId, userId)) return undefined;
+    try {
+        if (await filesAccessError(workspaceId, userId, false)) return undefined;
+        const files = await companionFiles(workspaceId, filePath, language);
+        return files.length ? files : undefined;
+    } catch {
+        return undefined;
+    }
+}
 
 // Aborts when the client disconnects before the response is sent, so a run still waiting for a Wandbox
 // slot doesn't spend one after the browser has given up
@@ -39,11 +64,17 @@ router.post('/run/direct', executionLimiter, async (req: Request, res: Response)
     }
 
     try {
-        const result = await executeDirectly({ code, language, stdin, args, signal: clientGone(res) });
+        const files = await companionsFor(req);
+        const result = await executeDirectly({ code, language, stdin, args, files, signal: clientGone(res) });
         if (!res.headersSent && !res.destroyed) res.status(200).json(result);
     } catch (error: any) {
         res.status(500).json({ error: error.message || 'Execution failed' });
     }
+});
+
+// The same files, for a run that happens in the browser (Python with Pyodide, JavaScript in a worker)
+router.get('/companions', async (req: Request, res: Response) => {
+    res.json({ files: (await companionsFor(req, 'query')) ?? [] });
 });
 
 // Get execution result

@@ -8,21 +8,34 @@
 //    don't change): on boot, once more after a deploy overlap, and whenever the judge goes idle
 //
 // When there is nothing to judge the judge makes no database queries at all, so Neon's compute can
-// suspend (free plan: 100 compute-hours a month). It wakes on a submission, a rejudge or a finish.
+// suspend (free plan: 100 compute-hours a month). It wakes on a submission, a rejudge, a finish, or a runner
+// connecting.
+//
+// A contest is judged on one backend (runner, piston or wandbox) from its first judged submission on, so time
+// limits mean the same for everyone. While that backend is offline (no runner connected) its submissions wait
+// in the queue rather than move to another one.
 
 import type { Prisma, Problem, Submission, TestCase, Verdict } from '@prisma/client';
 import prisma from '../../db';
-import { runForJudge, judgeBackend, type JudgeRun } from '../executionService';
+import {
+    runForJudge, runBatchForJudge, canBatch, judgeBackend, batchBudgetMs, BATCH_MAX_INPUT_BYTES, WANDBOX_BATCH_BUDGET_MS,
+    availableBackends, isBackend, isBackendAvailable, preferredJudgeBackend, type Backend, type JudgeRun,
+} from '../executionService';
+import { runnerHub } from '../execution/runnerHub';
+import { batchSize } from '../execution/batch';
 import { clip, clipTable, outputsMatch, overallVerdict, parseSqlTable, resultsMatch, scoreFor, type SqlTable } from './verdict';
 import { runSql, type SqlRun } from './sqlRunner';
 import { invalidateLeaderboard } from './leaderboard';
+import { contestAdminChanged, notifyUser } from '../../events/notify';
 
-const CONCURRENCY = Number(process.env.JUDGE_CONCURRENCY) || (judgeBackend === 'piston' ? 4 : 2);
+// Submissions judged at once: JUDGE_CONCURRENCY, or what the backends can take (every connected runner's slots)
+const concurrency = () =>
+    Number(process.env.JUDGE_CONCURRENCY) || Math.max(judgeBackend === 'piston' ? 4 : 2, runnerHub.capacity());
 // After a TLE the remaining tests are skipped (counted as failed). On by default on Wandbox, where every
 // timed-out test costs several seconds and a share of the shared rate limit.
-const STOP_AFTER_TLE = process.env.JUDGE_STOP_AFTER_TLE
+const stopAfterTle = (backend: Backend) => process.env.JUDGE_STOP_AFTER_TLE
     ? process.env.JUDGE_STOP_AFTER_TLE !== 'false'
-    : judgeBackend === 'wandbox';
+    : backend === 'wandbox';
 const STALE_AFTER_MS = 2 * 60_000;
 const HEARTBEAT_MS = Number(process.env.JUDGE_HEARTBEAT_MS) || 30_000;
 // While anything is being judged, look at the queue this often in case a wake-up was missed
@@ -97,10 +110,13 @@ interface TestOutcome {
     result: TestResult;
     compileOutput?: string; // CE
     failure?: string;       // IE: the execution backend failed
+    requeue?: boolean;      // IE because the contest's runner went offline: back to the queue
 }
 
-async function judgeCodeTest(submission: Submission, problem: Problem, test: TestCase, signal: AbortSignal): Promise<TestOutcome> {
-    const run = await runTest({
+async function judgeCodeTest(
+    submission: Submission, problem: Problem, test: TestCase, backend: Backend, signal: AbortSignal, batched?: JudgeRun,
+): Promise<TestOutcome> {
+    const run = batched ?? await runTest({
         code: submission.code,
         language: submission.language,
         stdin: test.input,
@@ -108,6 +124,7 @@ async function judgeCodeTest(submission: Submission, problem: Problem, test: Tes
         memoryLimitMb: problem.memoryLimitMb,
         priority: PRIORITY_JUDGE,
         signal,
+        backend,
     });
     const verdict = verdictForRun(run, test.expectedOutput);
     return {
@@ -120,6 +137,7 @@ async function judgeCodeTest(submission: Submission, problem: Problem, test: Tes
         },
         compileOutput: verdict === 'CE' ? clip(run.compileOutput) : undefined,
         failure: verdict === 'IE' ? run.message || 'The code runner is unavailable' : undefined,
+        requeue: verdict === 'IE' && run.requeue,
     };
 }
 
@@ -140,6 +158,60 @@ async function judgeSqlTest(submission: Submission, problem: Problem, test: Test
     };
 }
 
+// The tests from `index` that go in one batch: consecutive, all samples or all hidden (a program could print a
+// hidden input where a sample's output is shown), within the runner's time budget and an input size cap
+export function nextBatchGroup(tests: TestCase[], index: number, timeLimitMs: number, budgetMs = WANDBOX_BATCH_BUDGET_MS): TestCase[] {
+    const size = batchSize(timeLimitMs, budgetMs);
+    const group: TestCase[] = [];
+    let bytes = 0;
+    for (let i = index; i < tests.length && group.length < size; i++) {
+        if (tests[i].isSample !== tests[index].isSample) break;
+        const inputBytes = Buffer.byteLength(tests[i].input);
+        if (group.length > 0 && bytes + inputBytes > BATCH_MAX_INPUT_BYTES) break;
+        group.push(tests[i]);
+        bytes += inputBytes;
+    }
+    return group;
+}
+
+// Runs the next group of tests in one request and records what came back. Returns whether to keep batching
+// (false: this language or program can't be batched, judge test by test).
+async function judgeNextBatch(
+    submission: Submission, problem: Problem, tests: TestCase[], index: number, batched: Map<string, JudgeRun | null>,
+    backend: Backend, signal: AbortSignal,
+): Promise<boolean> {
+    const group = nextBatchGroup(tests, index, problem.timeLimitMs, batchBudgetMs(backend));
+    const request = {
+        code: submission.code,
+        language: submission.language,
+        inputs: group.map(t => t.input),
+        timeLimitMs: problem.timeLimitMs,
+        memoryLimitMb: problem.memoryLimitMb,
+        stopAfterTle: stopAfterTle(backend),
+        priority: PRIORITY_JUDGE,
+        signal,
+        backend,
+    };
+    let result = await runBatchForJudge(request);
+    for (const delay of RETRY_DELAYS_MS) {
+        if (result.kind !== 'ie' || !result.retryable || signal.aborted) break;
+        await sleep(delay);
+        result = await runBatchForJudge(request);
+    }
+    if (result.kind === 'unsupported') return false;
+    if (result.kind === 'ce') {
+        const run: JudgeRun = { kind: 'ce', stdout: '', stderr: '', compileOutput: result.compileOutput, timeMs: 0, timeExact: false };
+        group.forEach(t => batched.set(t.id, run));
+    } else if (result.kind === 'ie') {
+        const run: JudgeRun = { kind: 'ie', stdout: '', stderr: '', timeMs: 0, timeExact: false, message: result.message, requeue: result.requeue };
+        group.forEach(t => batched.set(t.id, run));
+    } else {
+        // Tests the batch didn't report (cut off, or output too large to report) get null: they run on their own
+        group.forEach((t, i) => batched.set(t.id, result.runs[i] ?? null));
+    }
+    return true;
+}
+
 let accepting = true;
 let judging = 0;
 let pumping = false;
@@ -152,7 +224,9 @@ const inFlight = new Map<string, { claimedAt: Date; lost: AbortController }>();
 // Takes the oldest queued submission in one statement. Timestamps are written as UTC wall time, the way
 // Prisma stores DateTime in `timestamp(3)` columns, so the token compares equal in later Prisma queries
 // whatever the session's time zone.
-export async function claimNextSubmission(): Promise<{ id: string; claimedAt: Date } | null> {
+// Skips contests judged on a backend that is offline now (no runner connected); SQL problems run here and
+// never wait.
+export async function claimNextSubmission(available: Backend[] = availableBackends()): Promise<{ id: string; claimedAt: Date } | null> {
     const claimedAt = new Date();
     const at = claimedAt.toISOString();
     const rows = await prisma.$queryRaw<{ id: string }[]>`
@@ -162,11 +236,14 @@ export async function claimNextSubmission(): Promise<{ id: string; claimedAt: Da
             "updatedAt" = (${at}::timestamptz AT TIME ZONE 'UTC'),
             "results" = '[]'::jsonb, "passed" = 0, "verdict" = NULL, "compileOutput" = NULL
         WHERE "id" = (
-            SELECT "id" FROM "Submission"
-            WHERE "status" = 'QUEUED'
-            ORDER BY "createdAt" ASC
+            SELECT s."id" FROM "Submission" s
+            JOIN "Contest" c ON c."id" = s."contestId"
+            JOIN "Problem" p ON p."id" = s."problemId"
+            WHERE s."status" = 'QUEUED'
+              AND (p."kind" = 'SQL' OR c."judgeBackend" IS NULL OR c."judgeBackend" = ANY(${available}::text[]))
+            ORDER BY s."createdAt" ASC
             LIMIT 1
-            FOR UPDATE SKIP LOCKED
+            FOR UPDATE OF s SKIP LOCKED
         )
         RETURNING "id"`;
     return rows.length ? { id: rows[0].id, claimedAt } : null;
@@ -195,7 +272,7 @@ export function pumpJudge() {
         try {
             do {
                 pumpAgain = false;
-                while (accepting && judging < CONCURRENCY) {
+                while (accepting && judging < concurrency()) {
                     const claim = await claimNextSubmission();
                     if (!claim) break;
                     judging++;
@@ -243,6 +320,14 @@ async function judgeSubmission(id: string, claimedAt: Date) {
     }
 }
 
+// The contest's backend, chosen when its first code submission is judged and kept after that
+export async function contestJudgeBackend(contestId: string): Promise<Backend> {
+    const preferred = preferredJudgeBackend();
+    await prisma.contest.updateMany({ where: { id: contestId, judgeBackend: null }, data: { judgeBackend: preferred } });
+    const contest = await prisma.contest.findUnique({ where: { id: contestId }, select: { judgeBackend: true } });
+    return isBackend(contest?.judgeBackend) ? contest.judgeBackend : preferred;
+}
+
 async function judgeClaimed(id: string, claimedAt: Date, signal: AbortSignal) {
     const submission = await prisma.submission.findUnique({
         where: { id },
@@ -251,13 +336,28 @@ async function judgeClaimed(id: string, claimedAt: Date, signal: AbortSignal) {
     if (!submission) return;
     const { problem } = submission;
     const tests = problem.tests;
+    const backend: Backend = problem.kind === 'CODE' ? await contestJudgeBackend(submission.contestId) : judgeBackend;
+
+    // The submitter's page and the organizer's monitor reload the submission when it moves
+    const announce = (status: string) => {
+        notifyUser(submission.userId, { type: 'submission', contestId: submission.contestId, id, status });
+        contestAdminChanged(submission.contestId, 'submissions');
+    };
+    announce('RUNNING');
 
     // Only write while we still own the claim (a rejudge or stale recovery may have taken it back)
     const save = async (data: Prisma.SubmissionUpdateManyMutationInput) => {
         if (signal.aborted) return false;
         const result = await prisma.submission.updateMany({ where: { id, status: 'RUNNING', startedAt: claimedAt }, data });
+        if (result.count === 1) announce(typeof data.status === 'string' ? data.status : 'RUNNING');
         return result.count === 1;
     };
+    // Back in the queue, keeping its place: its backend is offline, and claims skip it until it's back
+    const requeue = () => save({ status: 'QUEUED', startedAt: null, results: [], passed: 0 });
+    if (problem.kind === 'CODE' && !isBackendAvailable(backend)) {
+        await requeue();
+        return;
+    }
 
     const results: TestResult[] = [];
     let passed = 0;
@@ -266,15 +366,28 @@ async function judgeClaimed(id: string, claimedAt: Date, signal: AbortSignal) {
     let backendFailure: string | null = null;
     let lastSave = Date.now();
 
-    for (const test of tests) {
+    // Tests judged in batches (several in one request to the runner), filled in a group at a time; null means the
+    // batch couldn't report that test, which then runs on its own
+    const batched = new Map<string, JudgeRun | null>();
+    let batching = problem.kind === 'CODE' && canBatch(submission.language, backend);
+    const stopOnTle = stopAfterTle(backend);
+
+    for (const [index, test] of tests.entries()) {
         if (signal.aborted) return; // the claim is gone: whoever holds it now writes the result
         if (skipRest) {
             results.push({ verdict: skipRest, timeMs: null, timeExact: false, sample: test.isSample });
             continue;
         }
+        if (batching && !batched.has(test.id)) {
+            batching = await judgeNextBatch(submission, problem, tests, index, batched, backend, signal);
+        }
         const outcome = problem.kind === 'SQL'
             ? await judgeSqlTest(submission, problem, test)
-            : await judgeCodeTest(submission, problem, test, signal);
+            : await judgeCodeTest(submission, problem, test, backend, signal, batched.get(test.id) ?? undefined);
+        if (outcome.requeue) {
+            await requeue();
+            return;
+        }
         const { verdict } = outcome.result;
         if (verdict === 'AC') passed++;
         results.push(outcome.result);
@@ -282,7 +395,7 @@ async function judgeClaimed(id: string, claimedAt: Date, signal: AbortSignal) {
         if (verdict === 'CE') {
             compileOutput = outcome.compileOutput ?? '';
             skipRest = 'CE'; // the same code won't compile for the other tests either
-        } else if (verdict === 'TLE' && STOP_AFTER_TLE) {
+        } else if (verdict === 'TLE' && stopOnTle) {
             skipRest = 'SKIPPED';
         } else if (verdict === 'IE') {
             backendFailure = outcome.failure ?? 'The code runner is unavailable';
@@ -304,6 +417,7 @@ async function judgeClaimed(id: string, claimedAt: Date, signal: AbortSignal) {
         score: failed ? 0 : scoreFor(problem.points, passed, tests.length),
         results: results as unknown as Prisma.InputJsonValue,
         compileOutput: compileOutput ?? (failed ? backendFailure : null),
+        backend: problem.kind === 'CODE' ? backend : null,
         finishedAt: new Date(),
     });
     if (finished) invalidateLeaderboard(submission.contestId);
@@ -321,6 +435,8 @@ export async function recoverStaleSubmissions(olderThan = new Date(Date.now() - 
     return count;
 }
 
+let listeningForRunners = false;
+
 export function startJudge() {
     accepting = true;
     const bootTime = new Date();
@@ -335,7 +451,12 @@ export function startJudge() {
             .catch(err => console.error('[Judge] Recovery failed:', err))
             .finally(pumpJudge);
     }, STALE_AFTER_MS + 30_000).unref();
-    console.log(`[Judge] Ready (${judgeBackend}, ${CONCURRENCY} at a time${STOP_AFTER_TLE ? ', stop after TLE' : ''})`);
+    // Submissions waiting for a runner start as soon as one connects
+    if (!listeningForRunners) {
+        listeningForRunners = true;
+        runnerHub.on('change', () => pumpJudge());
+    }
+    console.log(`[Judge] Ready (${preferredJudgeBackend()} for new contests, ${concurrency()} at a time)`);
 }
 
 // On shutdown: stop claiming work and put this process's submissions back in the queue right away,
@@ -367,4 +488,4 @@ export async function queuePosition(submission: { status: string; createdAt: Dat
     return ahead + 1;
 }
 
-export const judgeSettings = { concurrency: CONCURRENCY, stopAfterTle: STOP_AFTER_TLE };
+export const judgeSettings = (backend: Backend) => ({ concurrency: concurrency(), stopAfterTle: stopAfterTle(backend) });

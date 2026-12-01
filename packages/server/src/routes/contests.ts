@@ -9,7 +9,11 @@ import * as store from '../services/WorkspaceStore';
 import { inWorkspace, persist } from '../collab/workspace';
 import { openFile } from '../collab/persistence';
 import { contestRunLimiter, contestSubmitLimiter, contestEventLimiter } from '../middleware/rateLimiter';
-import { runForJudge, judgeBackend, PISTON_MAX_RUN_MS, executionBacklog } from '../services/executionService';
+import {
+    runForJudge, runBatchForJudge, canBatch, judgeBackend, PISTON_MAX_RUN_MS, executionBacklog, type JudgeRun,
+    availableBackends, isBackend, isBackendAvailable, preferredJudgeBackend, type Backend,
+} from '../services/executionService';
+import { runnerHub } from '../services/execution/runnerHub';
 import {
     HttpError, handle, requireAccount, loadOwned, loadAccess, assertCanCompete, assertCanSeeProblems,
     phaseOf, contestWorkspaceId, withUniqueCode,
@@ -26,6 +30,7 @@ import {
 } from '../services/contest/sqlRunner';
 import { armContestEnd, closeSockets, contestKey, setReadOnly } from '../socket/registry';
 import { clientGone } from './execution';
+import { contestAdminChanged, contestChanged, notifyUser } from '../events/notify';
 
 const router = Router();
 
@@ -35,6 +40,20 @@ const MAX_SAMPLE_RUNS = 5;
 const MAX_PROBLEMS = 26;
 // Wandbox has no hard limit, but every test already includes compile and network time there
 const MAX_TIME_LIMIT_MS = judgeBackend === 'piston' ? PISTON_MAX_RUN_MS : 10_000;
+
+// What a contest is (or will be) judged on: its pinned backend, or what its first submission would pin
+const contestBackend = (contest: Contest): Backend => (isBackend(contest.judgeBackend) ? contest.judgeBackend : preferredJudgeBackend());
+
+// Sample runs aren't scored: the contest's backend when it's up, otherwise whatever is
+function sampleBackend(contest: Contest): Backend {
+    const backend = contestBackend(contest);
+    if (isBackendAvailable(backend)) return backend;
+    return judgeBackend;
+}
+
+const runnersSummary = () => runnerHub.status().runners.map(r => ({
+    name: r.name, capacity: r.capacity, busy: r.busy, sandbox: r.sandbox, languages: r.languages.map(l => l.language),
+}));
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 50 * 1024 * 1024, files: 250 } });
 
@@ -208,6 +227,7 @@ function validateSubmission(contest: Contest, problem: Problem, body: any) {
 
 const logEvent = (contestId: string, userId: string | null, type: Prisma.ContestEventCreateManyInput['type'], details?: object) =>
     prisma.contestEvent.create({ data: { contestId, userId, type, details: details as Prisma.InputJsonValue } })
+        .then(() => contestAdminChanged(contestId, 'events'))
         .catch(err => console.error('[Contests] Could not record event:', err));
 
 // ─── Contests: create, list, look up ─────────────────────────────────────────
@@ -334,6 +354,7 @@ router.patch('/:id', handle(async (req, res) => {
     const updated = await prisma.contest.update({ where: { id: contest.id }, data });
     if (data.leaderboard !== undefined) invalidateLeaderboard(contest.id);
     if (data.endsAt !== undefined && phaseOf(updated) === 'LIVE') armContestEnd(contest.id, updated.endsAt);
+    contestChanged(contest.id);
     res.json(contestSummary(updated));
 }));
 
@@ -353,6 +374,7 @@ router.post('/:id/start', handle(async (req, res) => {
     const endsAt = new Date(startsAt.getTime() + contest.durationMinutes * 60_000);
     const updated = await prisma.contest.update({ where: { id: contest.id }, data: { startsAt, endsAt } });
     await logEvent(contest.id, user.id, 'START', req.body?.at ? { scheduledFor: startsAt } : undefined);
+    contestChanged(contest.id);
     res.json(contestSummary(updated));
 }));
 
@@ -361,6 +383,7 @@ router.post('/:id/unschedule', handle(async (req, res) => {
     const { contest } = await loadOwned(req, req.params.id);
     if (phaseOf(contest) !== 'SCHEDULED') throw new HttpError(409, 'Only a scheduled contest can be unscheduled');
     const updated = await prisma.contest.update({ where: { id: contest.id }, data: { startsAt: null, endsAt: null } });
+    contestChanged(contest.id);
     res.json(contestSummary(updated));
 }));
 
@@ -370,6 +393,7 @@ router.post('/:id/end', handle(async (req, res) => {
     const updated = await prisma.contest.update({ where: { id: contest.id }, data: { endsAt: new Date() } });
     armContestEnd(contest.id, updated.endsAt); // already passed: every open editor becomes read-only now
     await logEvent(contest.id, user.id, 'END');
+    contestChanged(contest.id);
     invalidateLeaderboard(contest.id);
     res.json(contestSummary(updated));
 }));
@@ -380,15 +404,36 @@ router.delete('/:id', handle(async (req, res) => {
     await store.deleteWorkspacesWithPrefix(`${contest.code}__`);
     await prisma.contest.delete({ where: { id: contest.id } });
     invalidateLeaderboard(contest.id);
+    contestChanged(contest.id); // open pages reload and find it gone
     res.json({ message: 'Contest deleted' });
 }));
 
+// The organizer chooses what judges the contest. Verdicts already given stay; rejudge to apply the change to them.
+router.put('/:id/judge-backend', handle(async (req, res) => {
+    const { contest } = await loadOwned(req, req.params.id);
+    const backend = req.body?.backend;
+    if (!isBackend(backend)) throw new HttpError(400, 'backend must be runner, piston or wandbox');
+    if (backend === 'piston' && !process.env.PISTON_URL) throw new HttpError(400, 'This server has no Piston (PISTON_URL is not set)');
+    if (backend === 'runner' && !runnerHub.enabled) throw new HttpError(400, 'This server accepts no runners (RUNNER_TOKENS is not set)');
+    await prisma.contest.update({ where: { id: contest.id }, data: { judgeBackend: backend } });
+    contestAdminChanged(contest.id, 'submissions');
+    pumpJudge(); // submissions that were waiting for the old backend
+    res.json({ backend });
+}));
+
 router.get('/:id/judge-info', handle(async (req, res) => {
-    await loadOwned(req, req.params.id);
+    const { contest } = await loadOwned(req, req.params.id);
+    const backend = contestBackend(contest);
+    const settings = judgeSettings(backend);
     res.json({
-        backend: judgeBackend,
-        concurrency: judgeSettings.concurrency,
-        stopAfterTle: judgeSettings.stopAfterTle,
+        backend,
+        pinned: isBackend(contest.judgeBackend),
+        online: isBackendAvailable(backend),
+        available: availableBackends(),
+        pistonConfigured: !!process.env.PISTON_URL,
+        runners: runnersSummary(),
+        concurrency: settings.concurrency,
+        stopAfterTle: settings.stopAfterTle,
         maxTimeLimitMs: MAX_TIME_LIMIT_MS,
         maxTestsPerProblem: MAX_TESTS_PER_PROBLEM,
         languages: CONTEST_LANGUAGES.map(l => ({ id: l.id, label: l.label, ext: l.ext })),
@@ -582,6 +627,7 @@ router.post('/:id/join', handle(async (req, res) => {
     if (access.phase === 'ENDED') throw new HttpError(403, 'The contest has ended');
     const participant = await prisma.contestParticipant.create({ data: { contestId: access.contest.id, userId: access.user.id } });
     await logEvent(access.contest.id, access.user.id, 'JOIN');
+    contestAdminChanged(access.contest.id, 'participants');
     invalidateLeaderboard(access.contest.id);
     res.status(201).json({ status: participant.status });
 }));
@@ -624,7 +670,7 @@ router.get('/:id/problems', handle(async (req, res) => {
                 : p.tests.map(t => ({ input: t.input, expectedOutput: t.expectedOutput })),
             testCount: p._count.tests,
         }))),
-        judge: { backend: judgeBackend },
+        judge: { backend: contestBackend(access.contest) },
         serverNow: serverNow(),
     });
 }));
@@ -663,11 +709,13 @@ router.post('/:id/run', contestRunLimiter, handle(async (req, res) => {
     const problem = await problemOf(access.contest, req.body?.problemId);
     const { code, language } = validateSubmission(access.contest, problem, req.body);
     if (problem.kind === 'SQL') return res.json(await runSqlForParticipant(problem, code, req.body));
+    const backend = sampleBackend(access.contest);
     const limits = {
         timeLimitMs: problem.timeLimitMs,
         memoryLimitMb: problem.memoryLimitMb,
         priority: PRIORITY_INTERACTIVE,
         signal: clientGone(res), // the participant closed the tab: give the Wandbox slot back
+        backend,
     };
 
     if (req.body?.mode === 'custom') {
@@ -692,10 +740,23 @@ router.post('/:id/run', contestRunLimiter, handle(async (req, res) => {
         take: MAX_SAMPLE_RUNS,
     });
     if (samples.length === 0) throw new HttpError(400, 'This problem has no sample tests. Use custom input instead.');
+    // All samples in one request when the language allows it (instead of one per sample)
+    let batched: Array<JudgeRun | null> = [];
+    if (canBatch(language.id, backend)) {
+        const batch = await runBatchForJudge({
+            code, language: language.id, inputs: samples.map(s => s.input),
+            timeLimitMs: limits.timeLimitMs, memoryLimitMb: limits.memoryLimitMb, stopAfterTle: true,
+            priority: PRIORITY_INTERACTIVE, signal: limits.signal, backend,
+        });
+        if (batch.kind === 'runs') batched = batch.runs;
+        else if (batch.kind === 'ce') {
+            batched = [{ kind: 'ce', stdout: '', stderr: '', compileOutput: batch.compileOutput, timeMs: 0, timeExact: false }];
+        }
+    }
     const results = [];
     let compileOutput: string | null = null;
-    for (const sample of samples) {
-        const run = await runForJudge({ code, language: language.id, stdin: sample.input, ...limits });
+    for (const [i, sample] of samples.entries()) {
+        const run = batched[i] ?? await runForJudge({ code, language: language.id, stdin: sample.input, ...limits });
         const verdict = verdictForRun(run, sample.expectedOutput);
         results.push({
             verdict,
@@ -788,6 +849,7 @@ router.post('/:id/submit', contestSubmitLimiter, handle(async (req, res) => {
         },
     });
     pumpJudge();
+    contestAdminChanged(access.contest.id, 'submissions');
     res.status(201).json({ id: submission.id, status: submission.status, createdAt: submission.createdAt });
 }));
 
@@ -878,7 +940,11 @@ router.post('/:id/proctor', contestEventLimiter, handle(async (req, res) => {
                       (old."oldStatus" = 'ACTIVE') AS "wasActive"`;
         if (!updated) throw new HttpError(404, 'Join the contest first');
         const blockedNow = updated.wasActive && updated.status === 'BLOCKED';
-        if (blockedNow) setReadOnly(contestKey(access.contest.id, access.user.id), true);
+        if (blockedNow) {
+            setReadOnly(contestKey(access.contest.id, access.user.id), true);
+            notifyUser(access.user.id, { type: 'contest-status', contestId: access.contest.id, status: 'BLOCKED' });
+        }
+        contestAdminChanged(access.contest.id, 'participants'); // the monitor shows tab-switch counts
         await logEvent(access.contest.id, access.user.id, 'TAB_SWITCH', { count: updated.tabSwitchCount });
         if (blockedNow) await logEvent(access.contest.id, access.user.id, 'BLOCK', { reason, automatic: true });
         return res.json({
@@ -937,7 +1003,14 @@ router.get('/:id/monitor', handle(async (req, res) => {
         leaderboard: await getLeaderboard(contest),
         events: events.map(e => ({ id: e.id, type: e.type, userId: e.userId, username: e.user?.username ?? null, details: e.details, createdAt: e.createdAt })),
         submissions: submissions.map(s => ({ ...s, username: s.user.username, user: undefined })),
-        judge: { backend: judgeBackend, queued, backlog: executionBacklog() },
+        judge: {
+            backend: contestBackend(contest),
+            pinned: isBackend(contest.judgeBackend),
+            online: isBackendAvailable(contestBackend(contest)),
+            runners: runnersSummary().length,
+            queued,
+            backlog: executionBacklog(),
+        },
         serverNow: serverNow(),
     });
 }));
@@ -965,6 +1038,8 @@ router.post('/:id/participants/:uid/:action', handle(async (req, res) => {
     const key = contestKey(contest.id, participant.userId);
     if (action === 'remove') closeSockets(key, 4003, 'removed');
     else setReadOnly(key, action === 'block' || phaseOf(contest) !== 'LIVE');
+    notifyUser(participant.userId, { type: 'contest-status', contestId: contest.id, status: updated.status });
+    contestAdminChanged(contest.id, 'participants');
     await logEvent(contest.id, participant.userId, action.toUpperCase() as 'BLOCK' | 'UNBLOCK' | 'REMOVE', { by: user.username });
     invalidateLeaderboard(contest.id);
     res.json({ status: updated.status });

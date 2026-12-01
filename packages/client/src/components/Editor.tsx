@@ -20,6 +20,8 @@ interface CodeEditorProps {
     readOnly?: boolean;
     onCursorChange?: (line: number, column: number) => void;
     onAlert?: (message: string) => void;
+    // Move the cursor here once this file is shown (a search result); `key` makes repeated requests distinct
+    reveal?: { path: string; line: number; column: number; key: number } | null;
 }
 
 interface OpenModel {
@@ -42,6 +44,7 @@ function CodeEditor({
     readOnly = false,
     onCursorChange,
     onAlert,
+    reveal,
 }: CodeEditorProps) {
     const { theme: appTheme } = useTheme();
     const editorRef = useRef<Monaco.editor.IStandaloneCodeEditor | null>(null);
@@ -214,6 +217,18 @@ function CodeEditor({
         }
         awareness?.setLocalStateField('activeFile', path || null);
     }, [ready, path, ytext, language, awareness]);
+
+    // Jump to a requested position once its file's model is the one shown (the text may arrive after the request)
+    const revealed = useRef(0);
+    useEffect(() => {
+        const editor = editorRef.current;
+        if (!ready || !editor || !reveal || reveal.key === revealed.current) return;
+        if (reveal.path !== path || !ytext || editor.getModel() !== models.current.get(path)?.model) return;
+        revealed.current = reveal.key;
+        editor.setPosition({ lineNumber: reveal.line, column: reveal.column });
+        editor.revealLineInCenter(reveal.line);
+        editor.focus();
+    }, [ready, reveal, path, ytext]);
 
     // Dispose models of closed tabs
     useEffect(() => {

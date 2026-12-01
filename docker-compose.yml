@@ -45,6 +45,20 @@ services:
     security_opt:
       - label=disable
 
+  # A runner for local development (docs/runner.md): docker compose --profile runner up -d --build runner
+  # with RUNNER_TOKENS=dev-runner-token in packages/server/.env
+  runner:
+    profiles: ["runner"]
+    build: packages/runner
+    privileged: true
+    restart: unless-stopped
+    environment:
+      RUNNER_SERVER: http://host.docker.internal:3001
+      RUNNER_TOKEN: dev-runner-token
+      RUNNER_NAME: dev-runner
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
 volumes:
   piston_packages:
   colab_pg17:

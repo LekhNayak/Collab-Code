@@ -28,6 +28,7 @@ const OWNER_GRACE_MS = 8000;
 const MAX_COMMENT_LENGTH = 2000;
 const COMMENT_HISTORY = 200;
 const CLOSE_REMOVED = 4003;
+const CONTROL_PING_MS = 30_000;
 
 export class AccessError extends Error {
     constructor(public status: number, message: string) {
@@ -223,7 +224,19 @@ export function attachControl(ws: WebSocket, roomId: string, userId: string) {
     set.add(conn);
     offlineSince.delete(presenceKey(roomId, userId));
 
+    // A connection whose other end vanished (sleeping laptop, dropped Wi-Fi) never closes by itself and would
+    // keep its owner "online", and possibly acting owner, indefinitely. Ping it; drop it if it stops answering.
+    let alive = true;
+    ws.on('pong', () => { alive = true; });
+    const pinger = setInterval(() => {
+        if (!alive) return ws.terminate();
+        alive = false;
+        ws.ping();
+    }, CONTROL_PING_MS);
+    pinger.unref();
+
     ws.on('close', () => {
+        clearInterval(pinger);
         set!.delete(conn);
         if (set!.size === 0) controls.delete(roomId);
         if (isOnline(roomId, userId)) return;
@@ -305,7 +318,14 @@ export async function joinRoom(roomId: string, user: { id: string; name: string 
 
     const member = room.members.find(m => m.userId === user.id);
     if (!member) {
-        await prisma.collabMember.create({ data: { roomId, userId: user.id, username: name, role: room.defaultRole, status: 'PENDING' } });
+        // Two joins at once (a page opened twice, React's development double effects) both see "not a member
+        // yet"; the second finds the request the first one filed. (Prisma's upsert reads then inserts for this
+        // composite key, so it races the same way: a unique-key conflict is the reliable signal.)
+        await prisma.collabMember
+            .create({ data: { roomId, userId: user.id, username: name, role: room.defaultRole, status: 'PENDING' } })
+            .catch(err => {
+                if (err?.code !== 'P2002') throw err;
+            });
     } else if (member.status === 'KICKED') {
         // Removed people must ask again, and come back with whatever newcomers get now
         await prisma.collabMember.update({

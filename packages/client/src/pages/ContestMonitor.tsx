@@ -1,6 +1,7 @@
 import ThemeToggle from '../components/ThemeToggle';
 import { useCallback, useEffect, useState } from 'react';
 import { useVisibleInterval } from '../hooks/useVisibleInterval';
+import { useEventTopic } from '../events';
 import { useNavigate, useParams } from 'react-router-dom';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
@@ -90,8 +91,13 @@ export default function ContestMonitor() {
     useEffect(() => {
         load();
     }, [load]);
-    // Refresh every 5 seconds while the page is visible
-    useVisibleInterval(load, 5000);
+    // The server says when submissions, participants, events or standings change, and we reload then. A slow
+    // refresh stays for what changes without a notification (the code runner's queue length); without the
+    // events connection, refresh every 5 seconds as before.
+    const live = useEventTopic(id ? `contest-admin:${id}` : null, msg => {
+        if (msg?.type === 'changed') void load();
+    }, () => void load());
+    useVisibleInterval(load, live ? 30_000 : 5000);
 
     const act = async (action: () => Promise<unknown>, success?: string, detail?: string) => {
         setBusy(true);
@@ -147,7 +153,7 @@ export default function ContestMonitor() {
                                 <span className="font-mono text-accent-text">{contest.code}</span>
                                 {contest.phase === 'LIVE' && <span className="flex items-center gap-1"><Clock size={14} /> <Countdown target={contest.endsAt} offsetMs={clockOffset} className="text-success-text font-semibold" /> left</span>}
                                 {contest.phase === 'SCHEDULED' && <span className="flex items-center gap-1"><Clock size={14} /> starts in <Countdown target={contest.startsAt} offsetMs={clockOffset} className="text-accent-text font-semibold" /></span>}
-                                <span>· judge: {judge.backend}{judge.queued > 0 ? `, ${judge.queued} queued` : ''}{judge.backlog > 0 ? `, ${judge.backlog} runs waiting for Wandbox` : ''}</span>
+                                <span>· judge: {judge.backend}{judge.backend === 'runner' ? ` (${judge.runners} connected)` : ''}{!judge.online ? ', offline: submissions wait' : ''}{judge.queued > 0 ? `, ${judge.queued} queued` : ''}{judge.backlog > 0 ? `, ${judge.backlog} runs waiting for Wandbox` : ''}</span>
                             </div>
                         </div>
                     </div>

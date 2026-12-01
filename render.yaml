@@ -55,6 +55,10 @@ services:
       # (ngrok's free-plan header is always sent, so an ngrok URL needs nothing here)
       - key: PISTON_HEADERS
         sync: false
+      # Optional: runners that may connect (docs/runner.md). The hash `runner token` prints, "sha256:...";
+      # several separated by commas. Unset: no runner can connect.
+      - key: RUNNER_TOKENS
+        sync: false
       # Bearer token for GET /internal/metrics (memory, event-loop lag, DB queries per minute, sockets)
       - key: METRICS_TOKEN
         generateValue: true

@@ -30,6 +30,7 @@ Except for `/auth/register`, `/auth/login`, `/auth/guest`, `/healthz` and `/inte
 | `GET /git/tree/:workspaceId` | File tree. |
 | `POST /git/open/:workspaceId/*` | Loads a file into the live document. The content arrives over the WebSocket. |
 | `POST /git/flush/:workspaceId` | Saves pending editor changes now (Ctrl+S). |
+| `GET /git/search/:workspaceId?q=…` | Searches the workspace's files. `regex=1` for a regular expression, `case=1` to match case. Returns files with the line, column and a preview of each match. At most 500 results; skips `.git`, `node_modules`, binary files and files over 2 MB. 400 for an invalid regular expression. |
 | `GET /git/file/:workspaceId/*` | Reads a file, with live editor content if it's open. |
 | `PUT /git/file/:workspaceId/*` | Overwrites a file. Open editors update. |
 | `POST /git/file/:workspaceId/*` | Creates a file or folder. |
@@ -69,7 +70,7 @@ Except for `/auth/register`, `/auth/login`, `/auth/guest`, `/healthz` and `/inte
 | `POST /exam/:id/block`, `unblock`, `remove-student` | Admin | Moderates a student. Unblocking resets their count. |
 | `GET /exam/resolve/:roomCode` | Anyone signed in | Exam details from a code. |
 | `POST /exam/:id/join` | Student | Creates a session and logs the join. |
-| `POST /exam/:id/execute` | Student | Runs code and logs it. |
+| `POST /exam/:id/execute` | Student | Runs code and logs it. Takes `workspaceId` and `path` like `/execute/run/direct`. |
 | `POST /exam/:id/tab-switch` | Student | Logs a tab switch. The third blocks automatically. |
 | `POST /exam/:id/fullscreen-exit`, `alert` | Student | Logs a fullscreen exit or a paste alert. |
 | `POST /exam/:id/submit` | Student | Submits the exam. |
@@ -88,6 +89,7 @@ Except for `/auth/register`, `/auth/login`, `/auth/guest`, `/healthz` and `/inte
 | `GET /contests/:id/submissions`, `/submissions/:sid` | Your submissions, with a verdict per test. |
 | `GET /contests/:id/leaderboard` | Standings. |
 | `GET /contests/:id/monitor`, `POST /contests/:id/participants/:uid/block`, `unblock`, `remove` | Organizer live view and moderation. |
+| `GET /contests/:id/judge-info`, `PUT /contests/:id/judge-backend` | Organizer: what judges the contest (connected runners, limits), and changing it to `runner`, `piston` or `wandbox`. |
 
 ## Sessions and extensions
 
@@ -103,7 +105,10 @@ Except for `/auth/register`, `/auth/login`, `/auth/guest`, `/healthz` and `/inte
 
 | Endpoint | Description |
 |---|---|
-| `POST /execute/run/direct` | Runs code and returns the result. |
+| `POST /execute/run/direct` | Runs code and returns the result. With `workspaceId` and `path`, Python and JavaScript runs include [the files next to it](code-execution.md#programs-with-several-files). |
+| `GET /execute/companions?workspaceId&path&language` | The files a run of that file would include, for runs in the browser. |
+
+The terminal's interactive runs use the run socket (see below); `GET /internal/metrics` lists connected runners.
 | `POST /execute/run`, `GET /execute/result/:jobId` | Runs code as a job, then fetches its result. |
 
 ## WebSocket
@@ -114,7 +119,31 @@ Connect to `ws://localhost:3001/<code>?token=<jwt>`. Each document connection jo
 |---|---|---|
 | Collab | `/<CR-code>` | The room's document. Read-only for people who can't edit. |
 | Collab control | `/<CR-code>?mode=collab-control` | Presence, join requests, roles and comments as JSON messages. |
-| Exam | `/<EX-code>` | The student's own document. |
+| Exam | `/<EX-code>` | The student's own document. Read-only while they're blocked; closed (code 4003) when they're removed. |
 | Exam monitor | `/?mode=admin-monitor&examId=&studentId=` | Read-only view of a student's document (admin). |
-| Contest | `/<CT-code>` | The participant's own document. Read-only after the contest ends. |
+| Contest | `/<CT-code>` | The participant's own document. Becomes read-only when they're blocked or the contest ends, and closes (4003) when they're removed. |
 | Contest monitor | `/?mode=contest-monitor&contestId=&participantId=` | Read-only view of a participant's document (organizer). |
+| Events | `/_/events?mode=events` | "This changed" notifications, so pages reload instead of polling. See below. |
+| Run | `/_/run?mode=run` | The terminal's runs: `{t:'start', code, language, workspaceId?, path?}`, then `stdin`, `eof` and `kill`. The server sends `started` (backend, interactive), `out` as the program prints, and `exit`. Interactive only on a runner. |
+| Runners | `/_/runners` | Runner agents, with `Authorization: Bearer <runner token>` instead of a user token. See [Runners](runner.md#protocol). |
+
+### Events
+
+One connection per browser tab. The client subscribes to topics; the server checks access once, when subscribing, and then sends a message whenever something on that topic changes. Messages only say *what* changed: the page reloads that part with the REST call it already uses, and also reloads once after every reconnect so nothing missed while offline is lost.
+
+```
+→ {"op":"sub","topic":"contest:<id>","ref":1}      ← {"op":"ok","ref":1,"topic":"contest:<id>"}
+→ {"op":"unsub","topic":"contest:<id>"}            ← {"op":"err","ref":1,"topic":...,"code":403,"error":"..."}
+→ {"op":"ping"}                                    ← {"op":"pong"}
+                                                   ← {"op":"msg","topic":...,"data":{...}}
+                                                   ← {"op":"hb"}  (every 25 s)
+```
+
+| Topic | Who may subscribe | Messages (`data`) |
+|---|---|---|
+| `user` | Anyone (their own) | `{type:"submission", contestId, id, status}` when their submission is claimed, makes progress or finishes; `{type:"contest-status", contestId, status}` when blocked, unblocked or removed; `{type:"exam-status", examId, blocked, removed, reason}` |
+| `contest:<id>` | The organizer and participants | `{type:"contest"}` on start, end, rescheduling or settings changes; `{type:"leaderboard"}` when standings change (at most every 3 s) |
+| `contest-admin:<id>` | The organizer | `{type:"changed", what:[...]}`, `what` naming submissions, participants, events, leaderboard or contest (at most every second) |
+| `exam:<id>` | Admins | `{type:"changed"}` on any join, run, alert, tab switch, block or removal (at most every second) |
+
+While a topic isn't confirmed (connecting, or a server without events), pages fall back to polling as before.

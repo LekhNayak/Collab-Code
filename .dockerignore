@@ -9,3 +9,6 @@ packages/server/custom-extensions
 .env
 packages/server/.env
 *.log
+
+# The runner has its own image (packages/runner/Dockerfile)
+packages/runner

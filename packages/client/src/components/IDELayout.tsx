@@ -34,7 +34,9 @@ import Button from './ui/Button';
 import EditorTabs, { type TabInfo } from './EditorTabs';
 import { getLanguageFromFilename } from '../editorLanguages';
 import { createCursorStore } from '../cursorStore';
+import { useEventTopic } from '../events';
 import StatusBar from './StatusBar';
+import SearchPanel from './SearchPanel';
 import Terminal from './Terminal';
 import GitPanel from './GitPanel';
 import ExtensionPanel from './ExtensionPanel';
@@ -73,6 +75,8 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
     const isExamMode = manualExamMode || (roomId && roomId.startsWith('EX-'));
     const [roomBlocked, setRoomBlocked] = useState(false);
     const [roomBlockReason, setRoomBlockReason] = useState('');
+    const roomBlockedRef = useRef(roomBlocked);
+    useEffect(() => { roomBlockedRef.current = roomBlocked; }, [roomBlocked]);
     const [editorAlert, setEditorAlert] = useState<string | null>(null);
 
     // User ID from the JWT, for per-student workspace isolation
@@ -100,13 +104,16 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
 
     // Moving between read-only and editing changes which of this client's updates the server accepts. Reconnecting the
     // document socket re-syncs both sides, so edits dropped while read-only can't leave later ones stuck.
+    // Only while still inside: when someone is removed, write access also flips, but their connection is being torn
+    // down, and reconnecting it would bring back a provider that is no longer in use.
     const wasWriter = useRef(access.canWrite);
     useEffect(() => {
         if (wasWriter.current === access.canWrite) return;
         wasWriter.current = access.canWrite;
+        if (access.status !== 'active') return;
         collab?.provider.disconnect();
         collab?.provider.connect();
-    }, [access.canWrite, collab]);
+    }, [access.canWrite, access.status, collab]);
 
     // Tell owners and co-owners when someone asks to join
     const waitingCount = access.state?.members.filter(m => m.status === 'PENDING').length ?? 0;
@@ -215,6 +222,20 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
         const interval = setInterval(updateTimer, 1000);
         return () => clearInterval(interval);
     }, [examData]);
+
+    // An admin's block, unblock or removal reaches the student right away (before, only on their next tab
+    // switch or reload). Unblocking reloads the page: the exam starts again on a fresh connection.
+    useEventTopic(isExamMode && resolvedExamId ? 'user' : null, data => {
+        if (data?.type !== 'exam-status' || data.examId !== resolvedExamId) return;
+        if (data.blocked) {
+            setRoomBlocked(true);
+            setRoomBlockReason(data.removed
+                ? 'You have been removed from this exam.'
+                : data.reason || 'You are blocked from this exam.');
+        } else if (roomBlockedRef.current) {
+            window.location.reload();
+        }
+    });
 
     // Exit fullscreen whenever the student is kicked/blocked or leaves exam
     useEffect(() => {
@@ -790,6 +811,13 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
         });
     }, [tabs]);
 
+    // A search result: open its file (as from the tree) and put the cursor on the match
+    const [reveal, setReveal] = useState<{ path: string; line: number; column: number; key: number } | null>(null);
+    const openSearchResult = useCallback((path: string, line: number, column: number) => {
+        handleFileSelect({ name: path.split('/').pop() || path, path, type: 'file' });
+        setReveal({ path, line, column, key: Date.now() });
+    }, [handleFileSelect]);
+
     const handleTabClose = useCallback((path: string) => {
         setTabs((prev) => {
             const newTabs = prev.filter((t) => t.path !== path);
@@ -1206,9 +1234,7 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
                                 )
                             )}
                             {activePanel === 'search' && (
-                                <div style={{ padding: '8px 12px', color: 'var(--text-secondary)' }}>
-                                    Search coming soon...
-                                </div>
+                                <SearchPanel workspaceId={workspaceId} onOpen={openSearchResult} />
                             )}
                             {activePanel === 'git' && (
                                 <GitPanel
@@ -1308,6 +1334,7 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
                                         examId={resolvedExamId || undefined}
                                         onCursorChange={handleCursorChange}
                                         onAlert={setEditorAlert}
+                                        reveal={reveal}
                                     />
                                 </Suspense>
                                 {!activeYText && (
@@ -1423,6 +1450,7 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
                                         <Terminal
                                             id={t.id}
                                             examId={isExamMode ? resolvedExamId || undefined : undefined}
+                                            workspaceId={workspaceId}
                                             activeFile={activeTab}
                                             getActiveCode={getActiveCode}
                                             activeLanguage={activeLanguage}

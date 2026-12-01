@@ -4,6 +4,10 @@
 //    Piston with the usual language packages works without matching versions here.
 //  - Wandbox (https://wandbox.org, free, no key) otherwise. The public emkc.org Piston API is whitelist-only.
 import { metrics } from '../metrics';
+import {
+    batchCompilerOptions, batchFiles, batchHarness, batchLanguageOf, parseBatchOutput, SIGXCPU, SIGXFSZ, type BatchRecord,
+} from './execution/batch';
+import { runnerHub, RunnerUnavailableError, type RunnerJobResult } from './execution/runnerHub';
 
 const PISTON_URL = process.env.PISTON_URL?.replace(/\/$/, '');
 const WANDBOX_URL = (process.env.WANDBOX_URL || 'https://wandbox.org/api').replace(/\/$/, '');
@@ -33,6 +37,12 @@ const GO: LangConfig         = { piston: { language: 'go', version: '1.16.2' }, 
 const RUST: LangConfig       = { piston: { language: 'rust', version: '1.68.2' },       wandbox: { language: 'Rust', fallback: 'rust-1.82.0', compileMs: 20000 } };
 const BASH: LangConfig       = { piston: { language: 'bash', version: '5.2.0' },        wandbox: { language: 'Bash script', fallback: 'bash', compileMs: 0 } };
 
+// The name runner agents know each language by
+const RUNNER_NAMES = new Map<LangConfig, string>([
+    [PYTHON, 'python'], [JAVASCRIPT, 'javascript'], [TYPESCRIPT, 'typescript'], [JAVA, 'java'], [C, 'c'],
+    [CPP, 'cpp'], [GO, 'go'], [RUST, 'rust'], [BASH, 'bash'],
+]);
+
 const LANG_MAP: Record<string, LangConfig> = {
     python: PYTHON, py: PYTHON,
     javascript: JAVASCRIPT, js: JAVASCRIPT, node: JAVASCRIPT,
@@ -51,6 +61,8 @@ export interface ExecutionRequest {
     stdin?: string;
     args?: string[];
     signal?: AbortSignal; // e.g. the HTTP client went away: stop waiting for a Wandbox slot
+    files?: Array<{ file: string; code: string }>; // more files next to the program (execution/companions.ts)
+    noRunner?: boolean; // skip runner agents (the caller already tried them)
 }
 
 export interface ExecutionResult {
@@ -97,6 +109,37 @@ export function validateExecution(request: Pick<ExecutionRequest, 'code' | 'lang
     return null;
 }
 
+// ─── Backends ───────────────────────────────────────────────────────────────
+// runner: agents connected to this server (services/execution/runnerHub.ts, packages/runner)
+// piston: PISTON_URL, a Piston of your own (an ngrok'd one too)
+// wandbox: the free public API, always there
+
+export type Backend = 'runner' | 'piston' | 'wandbox';
+export const BACKENDS: Backend[] = ['runner', 'piston', 'wandbox'];
+export const isBackend = (value: unknown): value is Backend => BACKENDS.includes(value as Backend);
+
+export const isBackendAvailable = (backend: Backend) =>
+    backend === 'wandbox' || (backend === 'piston' && !!PISTON_URL) || (backend === 'runner' && runnerHub.connected > 0);
+export const availableBackends = () => BACKENDS.filter(isBackendAvailable);
+
+// What a contest is judged on when its first submission is judged (and from then on: see judge.ts).
+// JUDGE_BACKEND decides; otherwise a connected runner, then Piston, then Wandbox.
+export function preferredJudgeBackend(): Backend {
+    const wanted = process.env.JUDGE_BACKEND?.trim().toLowerCase();
+    if (isBackend(wanted)) return wanted;
+    if (runnerHub.connected > 0) return 'runner';
+    return PISTON_URL ? 'piston' : 'wandbox';
+}
+
+const runnerLanguage = (language: string) => {
+    const config = LANG_MAP[language.toLowerCase()];
+    return config ? RUNNER_NAMES.get(config) ?? null : null;
+};
+export const runnerHasLanguage = (language: string) => {
+    const name = runnerLanguage(language);
+    return !!name && runnerHub.supports(name);
+};
+
 export async function executeDirectly(request: ExecutionRequest): Promise<ExecutionResult> {
     const invalid = validateExecution(request);
     if (invalid) return { jobId: 'direct', status: 'failed', error: invalid };
@@ -104,10 +147,22 @@ export async function executeDirectly(request: ExecutionRequest): Promise<Execut
 
     const started = { at: Date.now() };
     try {
-        const result = PISTON_URL
-            ? await runOnPiston(langConfig, request, started)
-            : await runOnWandbox(langConfig, request, started);
-        metrics.execution(`${PISTON_URL ? 'piston' : 'wandbox'}:interactive`);
+        // A runner when one has the language; otherwise, or when they're all busy, the usual backend
+        let result: BackendResult | null = null;
+        if (!request.noRunner && runnerHasLanguage(request.language)) {
+            result = await runOnRunner(RUNNER_NAMES.get(langConfig)!, request, started).catch(error => {
+                if (error instanceof RunnerUnavailableError) return null;
+                throw error;
+            });
+            if (result) metrics.execution('runner:interactive');
+        }
+        if (!result) {
+            started.at = Date.now();
+            result = PISTON_URL
+                ? await runOnPiston(langConfig, request, started)
+                : await runOnWandbox(langConfig, request, started);
+            metrics.execution(`${PISTON_URL ? 'piston' : 'wandbox'}:interactive`);
+        }
         return {
             ...result,
             stdout: result.stdout !== undefined ? capOutput(result.stdout) : undefined,
@@ -129,6 +184,46 @@ export async function executeDirectly(request: ExecutionRequest): Promise<Execut
 }
 
 type BackendResult = Omit<ExecutionResult, 'jobId' | 'executionTime'>;
+
+// ─── Runner agents ──────────────────────────────────────────────────────────
+
+export const RUNNER_RUN_LIMITS = { cpuMs: 10_000, wallMs: 20_000, memoryMb: 512, outputBytes: MAX_INTERACTIVE_OUTPUT };
+// How long a run waits for a free runner before going to Piston or Wandbox instead
+const RUNNER_QUEUE_WAIT_MS = 15_000;
+
+async function runOnRunner(language: string, request: ExecutionRequest, started: { at: number }): Promise<BackendResult> {
+    const handle = runnerHub.submit(
+        {
+            kind: 'run', language, code: request.code, files: request.files, stdin: request.stdin ?? '',
+            limits: RUNNER_RUN_LIMITS, priority: 0, queueTimeoutMs: RUNNER_QUEUE_WAIT_MS,
+        },
+        { onStart: () => { started.at = Date.now(); } },
+        request.signal,
+    );
+    const result = await handle.result;
+    // The runner went away mid-run: nothing was shown yet, so it can run elsewhere
+    if (result.lost) throw new RunnerUnavailableError(result.error ?? 'The runner disconnected', 'busy');
+    return runnerRunResult(result);
+}
+
+const SIGNALS: Record<number, string> = { 6: 'SIGABRT', 8: 'SIGFPE', 9: 'SIGKILL', 11: 'SIGSEGV', 24: 'SIGXCPU', 25: 'SIGXFSZ' };
+
+// A runner's answer to a run, as the terminal shows it
+export function runnerRunResult(result: RunnerJobResult): BackendResult {
+    if (result.compile && !result.compile.ok) return { status: 'completed', stdout: '', stderr: result.compile.output, exitCode: 1 };
+    const exit = result.exit;
+    if (!exit) {
+        return { status: 'failed', error: result.error === 'cancelled' ? 'Execution cancelled' : result.error || 'The runner failed' };
+    }
+    let note = '';
+    if (exit.ole) note = 'Output limit exceeded';
+    else if (exit.oom) note = 'Memory limit exceeded';
+    else if (exit.wallKilled) note = 'Time limit exceeded';
+    else if (exit.sig === 24 || (exit.sig === 9 && exit.cpu >= RUNNER_RUN_LIMITS.cpuMs)) note = 'CPU time limit exceeded';
+    else if (exit.sig) note = `Killed by ${SIGNALS[exit.sig] ?? `signal ${exit.sig}`}`;
+    const stderr = note ? `${exit.stderr}${exit.stderr && !exit.stderr.endsWith('\n') ? '\n' : ''}${note}` : exit.stderr;
+    return { status: 'completed', stdout: exit.stdout, stderr, exitCode: exit.code ?? -1 };
+}
 
 // ─── Piston ─────────────────────────────────────────────────────────────────
 
@@ -223,7 +318,7 @@ const withTimeout = (ms: number, signal?: AbortSignal) =>
 async function runOnPiston(langConfig: LangConfig, request: ExecutionRequest, started: { at: number }): Promise<BackendResult> {
     started.at = Date.now();
     const response = await pistonExecute(langConfig, {
-        files: [{ content: request.code }],
+        files: [{ content: request.code }, ...(request.files ?? []).map(f => ({ name: f.file, content: f.code }))],
         stdin: request.stdin || '',
         args: request.args || [],
         run_timeout: PISTON_MAX_RUN_MS,
@@ -395,6 +490,7 @@ async function runOnWandbox(langConfig: LangConfig, request: ExecutionRequest, s
             code,
             stdin: request.stdin || '',
             'runtime-option-raw': (request.args || []).join('\n'),
+            ...(request.files?.length ? { codes: request.files } : {}),
         }),
     });
 
@@ -421,6 +517,7 @@ async function runOnWandbox(langConfig: LangConfig, request: ExecutionRequest, s
 //  - Wandbox can't take limits, so a run is cut off at timeLimit + the language's compile allowance +
 //    WANDBOX_OVERHEAD_MS (network and startup) and reported as an approximate TLE.
 
+// Without a runner: what judging used before runners existed (time limit caps, the judge's defaults)
 export const judgeBackend: 'piston' | 'wandbox' = PISTON_URL ? 'piston' : 'wandbox';
 // Piston rejects limits above its configured maximum (PISTON_RUN_TIMEOUT on the Piston host, default 3s)
 export const PISTON_MAX_RUN_MS = Number(process.env.PISTON_MAX_RUN_MS) || 3000;
@@ -438,6 +535,7 @@ export interface JudgeRequest {
     memoryLimitMb?: number | null;
     priority?: number;    // Wandbox queue order: 0 = interactive run (default), 1 = judging
     signal?: AbortSignal; // the judge lost its claim, or the HTTP client went away
+    backend?: Backend;    // the contest's (judge.ts); default: Piston if set, else Wandbox
 }
 
 export interface JudgeRun {
@@ -450,6 +548,7 @@ export interface JudgeRun {
     timeMs: number;
     timeExact: boolean;   // false on Wandbox: wall-clock including network and compilation
     retryable?: boolean;  // 'ie' caused by the backend being unavailable (5xx, 429, network)
+    requeue?: boolean;    // 'ie' because no runner is connected: wait in the queue for one
     message?: string;     // 'ie' details
 }
 
@@ -461,11 +560,21 @@ export async function runForJudge(request: JudgeRequest): Promise<JudgeRun> {
     if (!langConfig) {
         return { kind: 'ie', stdout: '', stderr: '', timeMs: 0, timeExact: false, message: `Unsupported language: ${request.language}` };
     }
+    const backend = request.backend ?? judgeBackend;
+    if (backend === 'runner') {
+        const batch = await runBatchForJudge({ ...request, inputs: [request.stdin], stopAfterTle: false });
+        switch (batch.kind) {
+            case 'ce': return { kind: 'ce', stdout: '', stderr: '', compileOutput: batch.compileOutput, timeMs: 0, timeExact: false };
+            case 'ie': return { kind: 'ie', stdout: '', stderr: '', timeMs: 0, timeExact: false, retryable: batch.retryable, requeue: batch.requeue, message: batch.message };
+            case 'runs': return batch.runs[0] ?? { kind: 'ie', stdout: '', stderr: '', timeMs: 0, timeExact: false, retryable: true, message: 'The runner reported no result' };
+            default: return { kind: 'ie', stdout: '', stderr: '', timeMs: 0, timeExact: false, message: `No runner has ${request.language}` };
+        }
+    }
     try {
-        const run = PISTON_URL
+        const run = backend === 'piston'
             ? await judgeOnPiston(langConfig, request, startTime)
             : await judgeOnWandbox(langConfig, request);
-        metrics.execution(`${judgeBackend}:${(request.priority ?? 0) > 0 ? 'judge' : 'samples'}`);
+        metrics.execution(`${backend}:${(request.priority ?? 0) > 0 ? 'judge' : 'samples'}`);
         return run;
     } catch (error: any) {
         if (error instanceof GateFullError) {
@@ -586,4 +695,258 @@ async function judgeOnWandbox(langConfig: LangConfig, request: JudgeRequest): Pr
     if (signal) return { ...base, kind: /kill|cpu time|xcpu/i.test(signal) ? 'tle' : 're' };
     if (status !== '0') return { ...base, kind: 're' };
     return { ...base, kind: 'ok' };
+}
+
+// ─── Batch judging (services/execution/batch.ts) ────────────────────────────
+// Many tests of one submission in one Wandbox request: Python, C and C++. A 10-test submission costs one request
+// instead of ten (and C/C++ compile once), against Wandbox's ~10 requests a minute.
+
+export type BatchResult =
+    | { kind: 'unsupported' }                                   // judge these tests one by one
+    | { kind: 'ce'; compileOutput: string }
+    | { kind: 'ie'; retryable: boolean; message: string; requeue?: boolean }
+    | { kind: 'runs'; runs: Array<JudgeRun | null> };           // null: not reported, run that test on its own
+
+export interface BatchJudgeRequest {
+    code: string;
+    language: string;
+    inputs: string[];
+    timeLimitMs: number;
+    memoryLimitMb?: number | null;
+    stopAfterTle: boolean;
+    priority?: number;
+    signal?: AbortSignal;
+    backend?: Backend;
+}
+
+// How much time a batch may take on Wandbox, beyond compiling
+export const WANDBOX_BATCH_BUDGET_MS = Number(process.env.WANDBOX_BATCH_BUDGET_MS) || 15_000;
+// ... and on a runner, which has no request size or time limit of its own
+export const RUNNER_BATCH_BUDGET_MS = Number(process.env.RUNNER_BATCH_BUDGET_MS) || 60_000;
+export const batchBudgetMs = (backend?: Backend) => (backend === 'runner' ? RUNNER_BATCH_BUDGET_MS : WANDBOX_BATCH_BUDGET_MS);
+// Inputs sent in one batch
+export const BATCH_MAX_INPUT_BYTES = 1024 * 1024;
+
+// A runner batches every language it has; Wandbox, the languages with a harness (execution/batch.ts)
+export const canBatch = (language: string, backend: Backend = judgeBackend) => {
+    if (process.env.JUDGE_BATCH === 'false') return false;
+    if (backend === 'runner') return runnerHasLanguage(language);
+    return backend === 'wandbox' && batchLanguageOf(language) !== null;
+};
+
+const SIGNAL_NAMES: Record<number, string> = { 6: 'SIGABRT', 8: 'SIGFPE', 9: 'SIGKILL', 11: 'SIGSEGV', 24: 'SIGXCPU', 25: 'SIGXFSZ' };
+
+/** How the judge sees one test of a batch (null: run it again on its own) */
+export function judgeRunFromRecord(record: BatchRecord, request: Pick<BatchJudgeRequest, 'timeLimitMs' | 'memoryLimitMb' | 'language'>): JudgeRun | null {
+    const python = batchLanguageOf(request.language) === 'python';
+    const { stdout, stderr } = record;
+    const base = {
+        stdout,
+        stderr,
+        exitCode: record.code ?? undefined,
+        signal: record.sig ? SIGNAL_NAMES[record.sig] ?? `signal ${record.sig}` : undefined,
+        timeMs: record.cpu,
+        timeExact: true, // CPU time from the operating system, not wall time over the network
+    };
+    const failed = record.sig !== null || record.code !== 0;
+    if (record.wallKilled || record.sig === SIGXCPU || record.cpu > request.timeLimitMs) return { ...base, kind: 'tle' };
+    if (record.ole) return { ...base, kind: 'ole' }; // a runner stops a program at the output limit
+    if (record.oom) return { ...base, kind: 'mle' }; // ... and at the memory limit
+    if (record.sig === SIGXFSZ || (python && failed && /File too large/.test(stderr))) return { ...base, kind: 'ole' };
+    if (record.stdoutTruncated) return null;
+    if (python && !stdout && failed && /\b(SyntaxError|IndentationError|TabError)\b/.test(stderr)) {
+        return { ...base, kind: 'ce', compileOutput: stderr };
+    }
+    const memoryKb = request.memoryLimitMb ? request.memoryLimitMb * 1024 : null;
+    if (failed && memoryKb && (record.rss >= 0.9 * memoryKb || /MemoryError|bad_alloc/.test(stderr))) return { ...base, kind: 'mle' };
+    if (memoryKb && record.rss > memoryKb) return { ...base, kind: 'mle' };
+    if (python && record.code === 127 && !stderr) return { ...base, kind: 'ie', message: 'The runner could not start Python', retryable: true };
+    if (failed) return { ...base, kind: 're' };
+    if (stdout.length > MAX_JUDGE_OUTPUT) return { ...base, kind: 'ole' };
+    return { ...base, kind: 'ok' };
+}
+
+export async function runBatchForJudge(request: BatchJudgeRequest): Promise<BatchResult> {
+    if (request.backend === 'runner') return runBatchOnRunner(request);
+    const batchLanguage = batchLanguageOf(request.language);
+    const langConfig = LANG_MAP[request.language.toLowerCase()];
+    if (!canBatch(request.language, request.backend ?? judgeBackend) || !batchLanguage || !langConfig) return { kind: 'unsupported' };
+
+    const limits = {
+        cpuMs: request.timeLimitMs,
+        wallMs: request.timeLimitMs * 2 + 1000,
+        outputBytes: MAX_JUDGE_OUTPUT,
+        memoryMb: request.memoryLimitMb ?? null,
+        stopAfterTle: request.stopAfterTle,
+    };
+    const compilers = await getWandboxCompilers();
+    const compiler = compilers.get(langConfig.wandbox.language) || langConfig.wandbox.fallback;
+    const body: Record<string, unknown> = {
+        compiler,
+        code: batchHarness(batchLanguage),
+        codes: batchFiles(batchLanguage, request.code, request.inputs, limits),
+    };
+    const options = batchCompilerOptions(batchLanguage);
+    if (options) body['compiler-option-raw'] = options;
+
+    try {
+        await wandboxGate.acquire(request.priority ?? 0, request.signal);
+    } catch (error: any) {
+        return { kind: 'ie', retryable: false, message: error.message };
+    }
+    let response: Response;
+    try {
+        response = await fetch(`${WANDBOX_URL}/compile.json`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: withTimeout(langConfig.wandbox.compileMs + request.inputs.length * limits.wallMs + 8000, request.signal),
+            body: JSON.stringify(body),
+        });
+    } catch (error: any) {
+        return { kind: 'ie', retryable: !request.signal?.aborted, message: error.message };
+    }
+    metrics.execution(`wandbox:batch`);
+    if (response.status === 429) wandboxGate.saturate();
+    if (!response.ok) {
+        const text = (await response.text()).slice(0, 300);
+        return { kind: 'ie', retryable: response.status >= 500 || response.status === 429, message: `Execution backend error (${response.status}): ${text}` };
+    }
+    const data = await response.json();
+    const output: string = data.program_output || '';
+    const records = parseBatchOutput(output);
+
+    if (records.length === 0 && data.compiler_error && String(data.status) !== '0') {
+        // An error in the harness itself (prog.c / prog.cc) isn't the participant's fault: judge one by one
+        if (/\bprog\.cc?\b/.test(data.compiler_error)) return { kind: 'unsupported' };
+        return { kind: 'ce', compileOutput: data.compiler_error };
+    }
+    const byIndex = new Map(records.map(r => [r.i, r]));
+    const runs = request.inputs.map((_, i) => {
+        const record = byIndex.get(i);
+        return record ? judgeRunFromRecord(record, request) : null;
+    });
+    // Stopped early (a TLE, or a syntax error on the first test): what's left isn't run, so leave it out
+    const last = Math.max(-1, ...records.map(r => r.i));
+    const stoppedEarly = last >= 0 && runs[last] && (runs[last]!.kind === 'tle' || runs[last]!.kind === 'ce');
+    return { kind: 'runs', runs: stoppedEarly ? runs.slice(0, last + 1) : runs };
+}
+
+// The same on a runner: every language, compiled once, each test in its own sandboxed process with exact CPU time
+async function runBatchOnRunner(request: BatchJudgeRequest): Promise<BatchResult> {
+    const language = runnerLanguage(request.language);
+    if (!language) return { kind: 'ie', retryable: false, message: `Unsupported language: ${request.language}` };
+    let result: RunnerJobResult;
+    try {
+        result = await runnerHub.submit(
+            {
+                kind: 'batch',
+                language,
+                code: request.code,
+                inputs: request.inputs,
+                limits: {
+                    cpuMs: request.timeLimitMs,
+                    wallMs: request.timeLimitMs * 2 + 1000,
+                    memoryMb: request.memoryLimitMb ?? null,
+                    outputBytes: MAX_JUDGE_OUTPUT,
+                },
+                stopAfterTle: request.stopAfterTle,
+                priority: request.priority ?? 1,
+            },
+            {},
+            request.signal,
+        ).result;
+    } catch (error: any) {
+        if (error instanceof RunnerUnavailableError) {
+            // No runner at all: the submission waits in the queue for one. A language no runner has, or a full line,
+            // is reported (the line: worth another try).
+            return { kind: 'ie', retryable: error.reason === 'busy', requeue: error.reason === 'offline', message: error.message };
+        }
+        return { kind: 'ie', retryable: false, message: request.signal?.aborted ? 'cancelled' : error.message };
+    }
+    metrics.execution('runner:batch');
+    if (result.lost) return { kind: 'ie', retryable: true, message: result.error ?? 'The runner disconnected' };
+    if (result.compile && !result.compile.ok) return { kind: 'ce', compileOutput: result.compile.output };
+    if (result.error) return { kind: 'ie', retryable: false, message: result.error };
+
+    const byIndex = new Map(result.records.map(r => [r.i, r]));
+    const runs = request.inputs.map((_, i) => {
+        const record = byIndex.get(i);
+        return record ? judgeRunFromRecord(record, request) : null;
+    });
+    const last = Math.max(-1, ...result.records.map(r => r.i));
+    const stoppedEarly = last >= 0 && runs[last] && (runs[last]!.kind === 'tle' || runs[last]!.kind === 'ce');
+    return { kind: 'runs', runs: stoppedEarly ? runs.slice(0, last + 1) : runs };
+}
+
+// ─── Streamed, interactive runs (the terminal's run socket) ─────────────────
+// On a runner, output arrives as the program prints it and typing reaches its stdin. Without one (or when all
+// are busy) the run goes to Piston or Wandbox as before, and its output arrives at the end.
+
+export const INTERACTIVE_RUN_LIMITS = { cpuMs: 10_000, wallMs: 5 * 60_000, memoryMb: 512, outputBytes: MAX_INTERACTIVE_OUTPUT };
+
+export interface StreamingRunHooks {
+    onStart: (info: { backend: Backend; interactive: boolean; runner?: string }) => void;
+    onOutput: (stream: 'stdout' | 'stderr', data: string) => void;
+}
+
+export interface StreamingRun {
+    result: Promise<ExecutionResult>; // stdout and stderr already went to onOutput
+    write(data: string): void;
+    end(): void;
+    cancel(): void;
+}
+
+export function startStreamingRun(request: ExecutionRequest, hooks: StreamingRunHooks): StreamingRun {
+    const controller = new AbortController();
+    const signal = request.signal ? AbortSignal.any([request.signal, controller.signal]) : controller.signal;
+    let job: ReturnType<typeof runnerHub.submit> | null = null;
+
+    const fallback = async (): Promise<ExecutionResult> => {
+        hooks.onStart({ backend: PISTON_URL ? 'piston' : 'wandbox', interactive: false });
+        const result = await executeDirectly({ ...request, signal, noRunner: true });
+        if (result.stdout) hooks.onOutput('stdout', result.stdout);
+        if (result.stderr) hooks.onOutput('stderr', result.stderr);
+        return { ...result, stdout: '', stderr: '' };
+    };
+
+    const run = async (): Promise<ExecutionResult> => {
+        const invalid = validateExecution(request);
+        if (invalid) return { jobId: 'stream', status: 'failed', error: invalid };
+        const language = runnerLanguage(request.language);
+        if (!language || !runnerHub.supports(language)) return fallback();
+        let started = Date.now();
+        job = runnerHub.submit(
+            {
+                kind: 'run', language, code: request.code, files: request.files, stdin: request.stdin ?? '',
+                limits: INTERACTIVE_RUN_LIMITS, stream: true, interactive: true, priority: 0, queueTimeoutMs: RUNNER_QUEUE_WAIT_MS,
+            },
+            {
+                onStart: runner => {
+                    started = Date.now();
+                    hooks.onStart({ backend: 'runner', interactive: true, runner });
+                },
+                onOutput: hooks.onOutput,
+            },
+            signal,
+        );
+        let result: RunnerJobResult;
+        try {
+            result = await job.result;
+        } catch (error: any) {
+            if (error instanceof RunnerUnavailableError) return fallback();
+            return { jobId: 'stream', status: 'failed', error: error.name === 'AbortError' ? 'Execution cancelled' : error.message };
+        }
+        metrics.execution('runner:interactive');
+        return { ...runnerRunResult(result), jobId: 'stream', executionTime: Date.now() - started };
+    };
+
+    return {
+        result: run(),
+        write: data => job?.write(data),
+        end: () => job?.end(),
+        cancel: () => {
+            controller.abort();
+            job?.cancel();
+        },
+    };
 }

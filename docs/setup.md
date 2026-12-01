@@ -46,6 +46,9 @@ Optional: **Piston** for sandboxed code execution, easiest to run with Docker. W
 | `PERSIST_MAX_FILE_BYTES` | No | Largest file copied to Postgres, and the largest file the editor opens (default `2097152`, 2 MB) |
 | `PERSIST_MAX_WORKSPACE_BYTES` | No | Total copied to Postgres per workspace (default `20971520`, 20 MB) |
 | `PERSIST_MAX_WORKSPACE_FILES` | No | Files copied to Postgres per workspace (default `2000`) |
+| `MAX_LIVE_DOCS` | No | Live documents kept in memory at once; new ones beyond this are asked to retry (default `300`) |
+| `DOC_MAX_CHARS` | No | Characters of open files one workspace's live document may hold (default `12582912`, 12 million) |
+| `WORKSPACE_LOCK_WAIT_MS` | No | How long a request waits for a busy workspace before failing (default `60000`) |
 | `MAX_ZIP_EXPANDED_BYTES` | No | How large an uploaded zip may expand (default `104857600`, 100 MB) |
 | `LOG_REQUESTS` | No | `all` logs every request, `errors` only errors and requests slower than a second (default `errors` in production, `all` otherwise) |
 | `METRICS_TOKEN` | No | Bearer token for `GET /internal/metrics`. Without it the endpoint is open outside production and off in production. |

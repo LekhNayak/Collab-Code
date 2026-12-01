@@ -103,7 +103,8 @@ export function useRoomAccess(roomId: string | undefined, displayName: string, e
             };
             socket.onclose = (event) => {
                 if (closed) return;
-                if (event.code === 4003) { setOutcome(o => o ?? 'removed'); return; }
+                // 4003: removed while connected; 4403: no longer allowed to listen (removed or declined meanwhile)
+                if (event.code === 4003 || event.code === 4403) { setOutcome(o => o ?? 'removed'); return; }
                 timer = setTimeout(connect, Math.min(1000 * 2 ** tries++, RECONNECT_MAX_MS));
             };
         };

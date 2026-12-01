@@ -66,6 +66,9 @@ export function useCollabWorkspace(
 
         return () => {
             provider.destroy();
+            // destroy() also drops the provider's listeners (stopOnRefusal included) but connect() would still work:
+            // a stale reference calling it would reconnect forever. Nothing may reconnect a destroyed provider.
+            provider.connect = () => {};
             doc.destroy();
             setWorkspace(null);
         };

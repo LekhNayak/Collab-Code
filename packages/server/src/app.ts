@@ -12,6 +12,7 @@ import { requestLogger } from './middleware/requestLogger';
 import { globalApiLimiter } from './middleware/rateLimiter';
 import { attachUser, requireAuth } from './middleware/auth';
 import { metricsSnapshot } from './metrics';
+import { runnerHub } from './services/execution/runnerHub';
 
 export const app = express();
 
@@ -46,7 +47,7 @@ app.get('/internal/metrics', (req, res) => {
     const token = process.env.METRICS_TOKEN;
     const given = req.headers.authorization?.replace(/^Bearer /, '') ?? req.query.token;
     if (token ? given !== token : process.env.NODE_ENV === 'production') return res.status(404).end();
-    res.json(metricsSnapshot());
+    res.json({ ...metricsSnapshot(), runners: runnerHub.status() });
 });
 
 // Verify the token once, then rate-limit by user (falls back to IP), then log

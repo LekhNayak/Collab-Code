@@ -23,21 +23,29 @@ Students and contest participants get a workspace each, so they can't see one an
 Every workspace has **one Yjs document on the server**, named `ws-<workspaceId>`. It holds:
 
 - `files`: one shared text per file path. Only the server adds entries. The first time anyone opens a file, the client calls `POST /git/open/...` and the server loads it from disk. The content then reaches every client over the WebSocket, so two people opening the same file can never duplicate it.
-- `saved`: a hash of each file's last saved version, and whether it uses CRLF line endings or a BOM.
+- `saved`: a hash of each file's last version the database has, and whether it uses CRLF line endings or a BOM.
 
 **In the browser**, the IDE keeps one document WebSocket and one Monaco editor for the whole session. Each open tab gets its own Monaco model bound to that file's shared text, so switching tabs is a model swap that keeps undo history, cursor and scroll position. A tab shows the unsaved dot while the hash of its text differs from the saved hash.
 
 **On the server**, edits are written to disk about a second after they happen (five seconds at most while someone keeps typing), then to Postgres. Saving also happens right away when the last person leaves, on `SIGTERM` or `SIGINT`, and on Ctrl+S (`POST /git/flush/...`). Git commit, status and push, and workspace downloads, save pending edits first.
 
-**Failures:** if the database is unreachable, the file stays marked unsaved and the save is retried with backoff. If a file changed on disk since the document last saved it, the disk wins.
+The document server (`collab/yws.ts`, a trimmed copy of y-websocket's server) sends each edit to everyone in the document except the person who made it, who already has it. Cursors and presence still go to everyone.
+
+**Failures:** if the database is unreachable, the file stays marked unsaved and the save is retried with backoff. If a file changed on disk since the document last saved it, the disk wins. The server remembers the size and modification time of what it last wrote, so it only reads a file back when something else may have changed it.
+
+**Shutdown:** on `SIGTERM` every open document stops accepting edits (clients keep what they type and send it to the next instance when they reconnect), then everything is saved: open documents, documents whose last person just left, and every queued database write.
 
 **Line endings:** the shared text always uses `\n`. The server remembers each file's line ending and BOM and restores them when writing, so Windows and Unix files keep their format.
 
 **Durability:** the disk under `DATA_DIR` is the working copy. Every change is also written to the `File` table, and files missing from disk are restored from there on first use. `.git`, `node_modules`, virtual environments and similar folders are not stored in Postgres.
 
-**Locking:** all disk and database work for a workspace (saves, file loads, file operations, git commands) runs one at a time through a per-workspace lock. A page reload can't load a file while the previous connection's final save is still being written.
+**Locking:** all disk work for a workspace (saves, file loads, file operations, git commands) runs one at a time through a per-workspace lock. A page reload can't load a file while the previous connection's final save is still being written. Database writes go through a separate per-workspace queue: an autosave releases the lock before writing to Postgres, so a slow or waking database doesn't hold up everyone's file operations, and writes still land in the order they happened (a save in flight can't bring back a file deleted after it). Anyone waiting more than 60 seconds for the lock gets a "busy, try again" error instead of waiting forever.
+
+**Limits:** files over 2 MB can't be opened in the editor, a workspace's live document holds at most 12 million characters of open files, and the server keeps at most 300 documents in memory at once (`MAX_LIVE_DOCS`); beyond that, new connections are asked to retry shortly.
 
 **Read-only people:** the server drops document updates from anyone who may not edit, and checks on every message, so a role change takes effect on the open connection.
+
+**Refused connections:** a WebSocket the server won't allow is accepted and immediately closed with 4000 plus the HTTP status (4401 not signed in, 4403 not allowed, 4404 not found). Browsers can't see the status of a refused upgrade, so clients used to retry forever; with a close code they stop.
 
 ## Project structure
 
@@ -73,6 +81,7 @@ packages/
 │       │   ├── IDELayout.tsx       IDE shell (/room/:roomId and /e/:roomId)
 │       │   ├── Editor.tsx          One Monaco instance, one model per tab
 │       │   ├── Terminal.tsx        Terminal and code execution
+│       │   ├── SearchPanel.tsx     Search across the workspace's files
 │       │   ├── FileExplorer.tsx    File tree
 │       │   ├── GitPanel.tsx        Source control
 │       │   ├── RoomGate.tsx        "Waiting to be let in" screen
@@ -84,6 +93,7 @@ packages/
 │       │   ├── contest/            Leaderboard, verdicts, markdown, SQL tables
 │       │   └── ui/                 Buttons, fields, dialogs and other primitives
 │       ├── contexts/               Theme, toasts, confirm dialogs
+│       ├── run/                    Browser runs (Pyodide, Web Worker) and the server run socket
 │       └── hooks/useProctoring.ts  Fullscreen, tab-switch and clipboard rules
 ├── server/                         Express API + WebSocket server
 │   ├── src/
@@ -91,19 +101,29 @@ packages/
 │   │   ├── socket/index.ts         WebSocket modes and who may connect
 │   │   ├── middleware/             Auth, rate limits, request log
 │   │   ├── routes/                 auth, git, execution, sessions, exam, contests, collab
+│   │   ├── events/                 Events WebSocket: topics, access, "this changed" notifications
 │   │   ├── collab/
+│   │   │   ├── yws.ts              Document WebSocket server (trimmed y-websocket)
 │   │   │   ├── persistence.ts      Live documents, autosave, shutdown flush
 │   │   │   ├── rooms.ts            Room roles, requests, presence, comments
-│   │   │   ├── lock.ts             Per-workspace lock
+│   │   │   ├── lock.ts             Per-workspace lock and database write queue
 │   │   │   ├── text.ts             Line endings, BOM and content hash
 │   │   │   └── workspace.ts        Workspace access checks
 │   │   └── services/
 │   │       ├── GitService.ts       Files on disk and isomorphic-git
 │   │       ├── WorkspaceStore.ts   Durable copy of files in Postgres
-│   │       ├── executionService.ts Piston and Wandbox
+│   │       ├── executionService.ts Runners, Piston and Wandbox, rate gate, batch judging
+│   │       ├── execution/          Runner hub, the terminal's run socket, Wandbox batch harness, multi-file runs
+│   │       ├── search.ts           Workspace search
 │   │       ├── sessionService.ts   IDE sessions
 │   │       ├── extensionRegistry.ts
 │   │       └── contest/            Judge, verdicts, leaderboard, SQL runner, test upload
 │   └── prisma/schema.prisma
+├── runner/                         Go runner agent (docs/runner.md)
+│   ├── cmd/runner/                 Entry point, settings, `runner token`
+│   └── internal/
+│       ├── agent/                  Connection to the server, jobs, streaming
+│       ├── sandbox/                Namespaces, job users, cgroups, limits
+│       └── lang/                   Languages: compile and run commands
 └── shared/                         Shared package
 ```

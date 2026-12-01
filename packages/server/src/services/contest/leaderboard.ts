@@ -3,6 +3,7 @@
 // never change the order).
 
 import prisma from '../../db';
+import { leaderboardChanged } from '../../events/notify';
 
 export interface LeaderboardRow {
     rank: number;
@@ -25,14 +26,38 @@ interface RawRow {
 
 const CACHE_MS = 5000;
 const cache = new Map<string, { at: number; rows: LeaderboardRow[] }>();
+// One computation per contest at a time: requests arriving together (a contest starting, everyone's
+// leaderboard reloading after a change notification) share it
+const inFlight = new Map<string, { generation: number; rows: Promise<LeaderboardRow[]> }>();
+const generations = new Map<string, number>();
 
+// Called wherever the standings may have changed; open leaderboards are told to reload (events/notify.ts)
 export function invalidateLeaderboard(contestId: string) {
     cache.delete(contestId);
+    generations.set(contestId, (generations.get(contestId) ?? 0) + 1);
+    leaderboardChanged(contestId);
 }
 
-export async function getLeaderboard(contest: { id: string; endsAt: Date | null }): Promise<LeaderboardRow[]> {
+export function getLeaderboard(contest: { id: string; endsAt: Date | null }): Promise<LeaderboardRow[]> {
     const cached = cache.get(contest.id);
-    if (cached && Date.now() - cached.at < CACHE_MS) return cached.rows;
+    if (cached && Date.now() - cached.at < CACHE_MS) return Promise.resolve(cached.rows);
+    const generation = generations.get(contest.id) ?? 0;
+    const running = inFlight.get(contest.id);
+    // A computation that started before the latest change might miss it: don't share that one
+    if (running && running.generation === generation) return running.rows;
+
+    const rows = computeLeaderboard(contest).then(result => {
+        // Cache only if nothing changed while computing
+        if ((generations.get(contest.id) ?? 0) === generation) cache.set(contest.id, { at: Date.now(), rows: result });
+        return result;
+    }).finally(() => {
+        if (inFlight.get(contest.id)?.rows === rows) inFlight.delete(contest.id);
+    });
+    inFlight.set(contest.id, { generation, rows });
+    return rows;
+}
+
+async function computeLeaderboard(contest: { id: string; endsAt: Date | null }): Promise<LeaderboardRow[]> {
 
     // Submissions made after the end (allowed for nobody but the organizer) never count
     const endsAt = contest.endsAt ?? new Date('9999-12-31');
@@ -77,6 +102,5 @@ export async function getLeaderboard(contest: { id: string; endsAt: Date | null 
             problems: row.problems ?? {},
         };
     });
-    cache.set(contest.id, { at: Date.now(), rows });
     return rows;
 }

@@ -73,13 +73,13 @@ export class GitService {
     }
 
     // ---- File Tree ----
-    getFileTree(workspaceId: string): FileTreeNode[] {
+    // Asynchronous, so a large workspace doesn't stall every other request and WebSocket while it's read
+    async getFileTree(workspaceId: string): Promise<FileTreeNode[]> {
         const dir = this.getWorkspacePath(workspaceId);
         if (!fs.existsSync(dir)) return [];
 
-        const crawl = (dirPath: string, relativeTo: string): FileTreeNode[] => {
-            const entries = fs.readdirSync(dirPath, { withFileTypes: true });
-            return entries
+        const crawl = async (dirPath: string, relativeTo: string): Promise<FileTreeNode[]> => {
+            const entries = (await fs.promises.readdir(dirPath, { withFileTypes: true }))
                 .filter(e => e.name !== '.git' && e.name !== 'node_modules')
                 .sort((a, b) => {
                     // Directories first, then alphabetical
@@ -87,25 +87,25 @@ export class GitService {
                         return a.isDirectory() ? -1 : 1;
                     }
                     return a.name.localeCompare(b.name);
-                })
-                .map(entry => {
-                    const fullPath = path.join(dirPath, entry.name);
-                    const relPath = path.relative(relativeTo, fullPath).replace(/\\/g, '/');
+                });
+            return Promise.all(entries.map(async (entry): Promise<FileTreeNode> => {
+                const fullPath = path.join(dirPath, entry.name);
+                const relPath = path.relative(relativeTo, fullPath).replace(/\\/g, '/');
 
-                    if (entry.isDirectory()) {
-                        return {
-                            name: entry.name,
-                            path: '/' + relPath,
-                            type: 'directory' as const,
-                            children: crawl(fullPath, relativeTo),
-                        };
-                    }
+                if (entry.isDirectory()) {
                     return {
                         name: entry.name,
                         path: '/' + relPath,
-                        type: 'file' as const,
+                        type: 'directory' as const,
+                        children: await crawl(fullPath, relativeTo),
                     };
-                });
+                }
+                return {
+                    name: entry.name,
+                    path: '/' + relPath,
+                    type: 'file' as const,
+                };
+            }));
         };
 
         return crawl(dir, dir);
@@ -281,14 +281,17 @@ export class GitService {
         const dir = this.getWorkspacePath(workspaceId);
         const matrix = await git.statusMatrix({ fs, dir });
 
+        const toAdd: string[] = [];
         for (const [filepath, head, workdir, stage] of matrix) {
             if (workdir === 0 && head === 1) {
                 // File was deleted
                 await git.remove({ fs, dir, filepath });
             } else if (workdir !== stage || head !== stage) {
-                await git.add({ fs, dir, filepath });
+                toAdd.push(filepath);
             }
         }
+        // One call for every changed file: the index is written once instead of once per file
+        if (toAdd.length > 0) await git.add({ fs, dir, filepath: toAdd });
     }
 
     // ---- Git Remove (unstage) ----

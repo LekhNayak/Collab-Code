@@ -35,6 +35,10 @@ One-time setup:
 
    Without this the Action fails safely at the migration step, since the tables already exist; nothing is deployed.
 
+### Runners (optional)
+
+To judge contests on your own machines and make the terminal interactive, set `RUNNER_TOKENS` on Render and start a runner anywhere with Docker. See [Runners](runner.md). Runners reconnect by themselves after a deploy or a restart.
+
 ### Keeping the server awake
 
 The free plan puts the server to sleep after 15 idle minutes, and waking it takes about a minute. A free uptime monitor (for example [UptimeRobot](https://uptimerobot.com) or [cron-job.org](https://cron-job.org)) requesting `https://<your-api>/healthz` every 10 minutes keeps it awake:
