@@ -9,7 +9,7 @@ import Markdown from '../components/contest/Markdown';
 import ResultTable from '../components/contest/ResultTable';
 import {
     contestApi, errorMessage, formatDuration, PHASE_LABEL, PHASE_STYLE,
-    type AdminProblem, type ContestSummary, type ProblemKind, type SqlTable, type TestMeta,
+    type AdminProblem, type ContestSummary, type JudgeBackend, type ProblemKind, type SqlTable, type TestMeta,
 } from '../contestApi';
 import { useServerClock, msUntil } from '../contest/clock';
 import { useDialog } from '../contexts/dialog';
@@ -74,10 +74,12 @@ export default function ContestManage() {
         }
     }, [id, sync]);
 
+    const loadJudge = useCallback(() => contestApi.judgeInfo(id).then(setJudge).catch(() => {}), [id]);
+
     useEffect(() => {
         refresh();
-        contestApi.judgeInfo(id).then(setJudge).catch(() => {});
-    }, [id, refresh]);
+        loadJudge();
+    }, [id, refresh, loadJudge]);
 
     const flash = (message: string) => toast.success(message);
 
@@ -181,12 +183,23 @@ export default function ContestManage() {
 
                 {error && <div className="mb-4 shrink-0 rounded-lg  bg-danger/10 px-4 py-3 text-danger-text flex justify-between">{error}<button onClick={() => setError('')}><X size={16} /></button></div>}
 
+                {judge && problems.some(p => p.kind !== 'SQL') && (
+                    <JudgeBackendCard
+                        judge={judge}
+                        busy={busy}
+                        onChange={backend => act(async () => {
+                            await contestApi.setJudgeBackend(contest.id, backend);
+                            await loadJudge();
+                        }, 'Judge changed')}
+                    />
+                )}
+
                 {judge?.backend === 'wandbox' && problems.some(p => p.kind !== 'SQL') && (
                     <div className="mb-5 shrink-0 rounded-lg bg-warning/10 px-4 py-3 text-warning-text text-sm flex gap-3">
                         <AlertTriangle size={18} className="shrink-0 mt-0.5 text-warning-text" />
                         <div>
                             Judging runs on the free Wandbox API: about 9 test runs per minute for the whole server, and time limits are approximate
-                            (compile and network time included). Fine for trying things out; for a real contest, run Piston and set <code className="font-mono text-warning-text">PISTON_URL</code> on the server.
+                            (compile and network time included). Fine for trying things out; for a real contest, connect a runner (see the runner guide) or set <code className="font-mono text-warning-text">PISTON_URL</code> on the server.
                             Keep tests few and order them small to large{judge.stopAfterTle ? ' (after a time-out the remaining tests are skipped)' : ''}.
                         </div>
                     </div>
@@ -325,6 +338,50 @@ export default function ContestManage() {
 
 // ─── Settings ─────────────────────────────────────────────────────────────────
 
+const BACKEND_LABEL: Record<JudgeBackend, string> = { runner: 'Runners', piston: 'Piston', wandbox: 'Wandbox' };
+
+// What judges this contest. Chosen when the first submission is judged and kept, so every participant gets the
+// same time limits; the organizer can change it here.
+function JudgeBackendCard({ judge, busy, onChange }: {
+    judge: JudgeInfo;
+    busy: boolean;
+    onChange: (backend: JudgeBackend) => void;
+}) {
+    const describe = (backend: JudgeBackend) => {
+        if (backend === 'runner') {
+            const slots = judge.runners.reduce((n, r) => n + r.capacity, 0);
+            return judge.runners.length ? `${judge.runners.length} connected, ${slots} at a time` : 'none connected';
+        }
+        if (backend === 'piston') return judge.pistonConfigured ? 'your Piston' : 'not set up';
+        return 'free, about 9 runs a minute';
+    };
+    return (
+        <div className={`${cardClass} mb-5 shrink-0 px-4 py-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-sm`}>
+            <label htmlFor="cm-judge" className="font-medium text-fg">Judged on</label>
+            <select
+                id="cm-judge"
+                className={`${inputClass} w-auto`}
+                value={judge.backend}
+                disabled={busy}
+                onChange={e => onChange(e.target.value as JudgeBackend)}
+            >
+                {(['runner', 'piston', 'wandbox'] as const).map(b => (
+                    <option key={b} value={b} disabled={b === 'piston' && !judge.pistonConfigured}>
+                        {BACKEND_LABEL[b]} ({describe(b)})
+                    </option>
+                ))}
+            </select>
+            <span className="text-fg-muted">
+                {!judge.online
+                    ? 'Offline: submissions wait in the queue until it is back.'
+                    : judge.pinned
+                        ? 'Kept for the whole contest. Rejudge to apply a change to earlier submissions.'
+                        : 'Chosen when the first submission is judged, then kept.'}
+            </span>
+        </div>
+    );
+}
+
 function SettingsCard({ contest, judge, busy, onSave }: {
     contest: ContestSummary;
     judge: JudgeInfo | null;
@@ -442,7 +499,7 @@ function ProblemEditor({ contest, problem, judge, busy, act, onError, refresh }:
         ...common,
         ...(isSql
             ? { sqlSchema, sqlSolution, sqlOrderMatters: orderMatters }
-            : judge?.backend === 'piston' ? { memoryLimitMb: memoryLimit ? Number(memoryLimit) : null } : {}),
+            : judge && judge.backend !== 'wandbox' ? { memoryLimitMb: memoryLimit ? Number(memoryLimit) : null } : {}),
     }), isSql && problem.tests.length > 0 ? 'Problem saved, expected results recomputed' : 'Problem saved');
 
     // Only before any test exists: tests mean different things for the two types
@@ -500,7 +557,7 @@ function ProblemEditor({ contest, problem, judge, busy, act, onError, refresh }:
                 ) : (
                     <div>
                         <label htmlFor="cm-8" className={labelClass} title="Only enforced by Piston">Memory (MB)</label>
-                        <input id="cm-8" type="number" min={16} value={memoryLimit} onChange={e => setMemoryLimit(e.target.value)} disabled={judge?.backend !== 'piston'} placeholder={judge?.backend === 'piston' ? 'none' : 'Piston only'} className={inputClass} />
+                        <input id="cm-8" type="number" min={16} value={memoryLimit} onChange={e => setMemoryLimit(e.target.value)} disabled={!judge || judge.backend === 'wandbox'} placeholder={judge && judge.backend !== 'wandbox' ? 'none' : 'Not on Wandbox'} className={inputClass} />
                     </div>
                 )}
             </div>

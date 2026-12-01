@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { executeCode, executeExamCode, getRunCompanions, type ExecutionResult } from '../api';
 import { BrowserRunUnavailable, browserLanguage, runInBrowser, runWhere, setRunWhere } from '../run/browserRun';
+import { RunSocketUnavailable, runOnServer, type ServerRun } from '../run/serverRun';
 
 interface TerminalProps {
     id: string;
@@ -80,6 +81,9 @@ export default function Terminal({
     const [commandHistory, setCommandHistory] = useState<string[]>([]);
     const [historyIndex, setHistoryIndex] = useState(-1);
     const [cwd, setCwd] = useState('/');
+    // A program running on the server (stoppable), and whether it reads what's typed (on a runner agent)
+    const activeRun = useRef<ServerRun | null>(null);
+    const [acceptsInput, setAcceptsInput] = useState(false);
 
     // Auto-scroll to bottom when new lines appear
     useEffect(() => {
@@ -145,9 +149,42 @@ export default function Terminal({
                     });
                     openStream.current = null;
                     if (result.error) appendLine('error', result.error);
+                    if (/\bEOFError\b|readFileSync\(0/.test(result.stderr ?? '') || /\bEOFError\b/.test(result.stdout ?? '')) {
+                        appendLine('system', 'This program reads input, which a browser run can\'t type into. "runner server" runs it on the server, where you can.');
+                    }
                 } catch (err) {
                     if (!(err instanceof BrowserRunUnavailable)) throw err;
                     appendLine('system', `Couldn't run in the browser (${err.message}). Running on the server instead.`);
+                }
+            }
+            // On the server through the run socket: output as it's printed, and with a runner, typing goes to the
+            // program. Exams use HTTP, which logs every run.
+            let runner: string | undefined;
+            if (!result && !examId) {
+                try {
+                    openStream.current = null;
+                    const run = runOnServer({ code, language, source }, {
+                        onStart: info => {
+                            runner = info.runner;
+                            if (info.interactive) {
+                                setAcceptsInput(true);
+                                appendLine('system', 'Type input and press Enter. Ctrl+D ends the input, Ctrl+C stops the program.');
+                            }
+                        },
+                        onOutput: (stream, text) => streamText(stream === 'stdout' ? 'output' : 'error', text),
+                    });
+                    activeRun.current = run;
+                    result = await run.result;
+                    openStream.current = null;
+                    // Already shown as it arrived; what's left is the ending (a time-out, a compile error)
+                    if (result.stderr) appendMultiLine('error', result.stderr);
+                    if (result.error) appendLine('error', result.error);
+                } catch (err) {
+                    if (!(err instanceof RunSocketUnavailable)) throw err;
+                } finally {
+                    activeRun.current = null;
+                    openStream.current = null;
+                    setAcceptsInput(false);
                 }
             }
             if (!result) {
@@ -161,7 +198,7 @@ export default function Terminal({
 
             const exitInfo = result.exitCode !== undefined ? ` | exit: ${result.exitCode}` : '';
             const timeInfo = result.executionTime ? ` | ${result.executionTime}ms` : '';
-            const whereInfo = result.jobId.startsWith('browser-') ? ' | in browser' : '';
+            const whereInfo = result.jobId.startsWith('browser-') ? ' | in browser' : runner ? ` | on ${runner}` : '';
             appendLine('system', `─── ${result.status}${exitInfo}${timeInfo}${whereInfo} ───`);
         } catch (err: any) {
             appendLine('error', `Execution failed: ${err.message}`);
@@ -437,8 +474,29 @@ export default function Terminal({
         appendLine('error', `Unknown command: "${cmdName}". Type "help" for commands.`);
     }, [appendLine, appendMultiLine, runCode, getActiveCode, activeLanguage, activeFile, examId, cwd, resolvePath, onCreateFile, onDeleteFile, onMoveFile, onReadFile, onListFiles]);
 
+    // A typed line goes to the running program; shown after a prompt it printed without a newline, as a terminal would
+    const sendInput = (line: string) => {
+        if (openStream.current) {
+            openStream.current = null;
+            setLines(prev => {
+                const next = prev.slice();
+                const last = next[next.length - 1];
+                if (last) next[next.length - 1] = { ...last, content: last.content + line };
+                return next;
+            });
+        } else {
+            appendLine('input', line);
+        }
+        activeRun.current?.write(line + '\n');
+    };
+
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
+        if (acceptsInput && activeRun.current) {
+            sendInput(input);
+            setInput('');
+            return;
+        }
         if (isRunning || !input.trim()) return;
         const cmd = input;
         setInput('');
@@ -448,6 +506,22 @@ export default function Terminal({
     };
 
     const handleKeyDown = (e: React.KeyboardEvent) => {
+        if (activeRun.current && e.ctrlKey && (e.key === 'c' || e.key === 'd')) {
+            // Ctrl+C copies when text is selected, as usual
+            if (e.key === 'c' && window.getSelection()?.toString()) return;
+            e.preventDefault();
+            if (e.key === 'c') {
+                appendLine('system', '^C');
+                activeRun.current.kill();
+            } else if (acceptsInput) {
+                if (input) sendInput(input);
+                setInput('');
+                appendLine('system', '^D');
+                activeRun.current.end();
+            }
+            return;
+        }
+        if (acceptsInput) return; // no command history while typing into a program
         if (e.key === 'ArrowUp') {
             e.preventDefault();
             if (commandHistory.length > 0 && historyIndex < commandHistory.length - 1) {
@@ -487,21 +561,21 @@ export default function Terminal({
             </div>
             <form onSubmit={handleSubmit} className="terminal-input-row">
                 <span className="terminal-prompt-char">
-                    {isRunning ? '⏳' : <>{promptDir} $</>}
+                    {acceptsInput ? '›' : isRunning ? '⏳' : <>{promptDir} $</>}
                 </span>
                 <input
                     ref={inputRef}
                     type="text"
-                    aria-label="Terminal command"
+                    aria-label={acceptsInput ? 'Program input' : 'Terminal command'}
                     className="terminal-cmd-input"
                     value={input}
                     onChange={(e) => setInput(e.target.value)}
                     onKeyDown={handleKeyDown}
-                    disabled={isRunning}
+                    disabled={isRunning && !acceptsInput}
                     autoFocus
                     spellCheck={false}
                     autoComplete="off"
-                    placeholder={isRunning ? 'Running...' : 'Type a command...'}
+                    placeholder={acceptsInput ? 'Input for the program (Enter sends a line)' : isRunning ? 'Running...' : 'Type a command...'}
                 />
             </form>
         </div>

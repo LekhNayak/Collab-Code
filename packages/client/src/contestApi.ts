@@ -180,6 +180,9 @@ export type ContestSettings = Partial<Pick<ContestSummary, 'title' | 'descriptio
     languages?: string[];
 };
 
+// What judges a contest: runner agents, a Piston of the organizer's own, or the free Wandbox API
+export type JudgeBackend = 'runner' | 'piston' | 'wandbox';
+
 export const contestApi = {
     // Organizer
     create: (settings: ContestSettings) => request<ContestSummary>('POST', '', settings),
@@ -190,12 +193,16 @@ export const contestApi = {
     unschedule: (id: string) => request<ContestSummary>('POST', `/${id}/unschedule`),
     end: (id: string) => request<ContestSummary>('POST', `/${id}/end`),
     remove: (id: string) => request<{ message: string }>('DELETE', `/${id}`),
-    judgeInfo: (id: string) => request<{ backend: 'piston' | 'wandbox'; concurrency: number; stopAfterTle: boolean; maxTimeLimitMs: number; maxTestsPerProblem: number; languages: ContestLanguageInfo[]; sql: { engine: string; maxTimeLimitMs: number; memoryLimitMb: number } }>('GET', `/${id}/judge-info`),
+    judgeInfo: (id: string) => request<{
+        backend: JudgeBackend; pinned: boolean; online: boolean; available: JudgeBackend[]; pistonConfigured: boolean;
+        runners: Array<{ name: string; capacity: number; busy: number; sandbox: string; languages: string[] }>;
+        concurrency: number; stopAfterTle: boolean; maxTimeLimitMs: number; maxTestsPerProblem: number; languages: ContestLanguageInfo[]; sql: { engine: string; maxTimeLimitMs: number; memoryLimitMb: number } }>('GET', `/${id}/judge-info`),
 
     addProblem: (id: string, problem: Partial<AdminProblem>) => request<AdminProblem>('POST', `/${id}/problems`, problem),
     updateProblem: (id: string, problemId: string, problem: Partial<AdminProblem>) => request<AdminProblem>('PATCH', `/${id}/problems/${problemId}`, problem),
     deleteProblem: (id: string, problemId: string) => request<{ message: string }>('DELETE', `/${id}/problems/${problemId}`),
     rejudgeProblem: (id: string, problemId: string) => request<{ requeued: number }>('POST', `/${id}/problems/${problemId}/rejudge`),
+    setJudgeBackend: (id: string, backend: JudgeBackend) => request<{ backend: JudgeBackend }>('PUT', `/${id}/judge-backend`, { backend }),
 
     getTest: (id: string, problemId: string, testId: string) => request<TestCase>('GET', `/${id}/problems/${problemId}/tests/${testId}`),
     addTest: (id: string, problemId: string, test: Partial<TestCase>) => request<TestCase>('POST', `/${id}/problems/${problemId}/tests`, test),
@@ -251,7 +258,7 @@ export interface MonitorData {
     leaderboard: LeaderboardRow[];
     events: { id: string; type: string; userId: string | null; username: string | null; details: Record<string, unknown> | null; createdAt: string }[];
     submissions: (SubmissionSummary & { userId: string; username: string })[];
-    judge: { backend: string; queued: number; backlog: number };
+    judge: { backend: JudgeBackend; pinned: boolean; online: boolean; runners: number; queued: number; backlog: number };
     serverNow: string;
 }
 

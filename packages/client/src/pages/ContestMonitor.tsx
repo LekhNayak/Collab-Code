@@ -153,7 +153,7 @@ export default function ContestMonitor() {
                                 <span className="font-mono text-accent-text">{contest.code}</span>
                                 {contest.phase === 'LIVE' && <span className="flex items-center gap-1"><Clock size={14} /> <Countdown target={contest.endsAt} offsetMs={clockOffset} className="text-success-text font-semibold" /> left</span>}
                                 {contest.phase === 'SCHEDULED' && <span className="flex items-center gap-1"><Clock size={14} /> starts in <Countdown target={contest.startsAt} offsetMs={clockOffset} className="text-accent-text font-semibold" /></span>}
-                                <span>· judge: {judge.backend}{judge.queued > 0 ? `, ${judge.queued} queued` : ''}{judge.backlog > 0 ? `, ${judge.backlog} runs waiting for Wandbox` : ''}</span>
+                                <span>· judge: {judge.backend}{judge.backend === 'runner' ? ` (${judge.runners} connected)` : ''}{!judge.online ? ', offline: submissions wait' : ''}{judge.queued > 0 ? `, ${judge.queued} queued` : ''}{judge.backlog > 0 ? `, ${judge.backlog} runs waiting for Wandbox` : ''}</span>
                             </div>
                         </div>
                     </div>
