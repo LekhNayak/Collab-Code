@@ -1,0 +1,50 @@
+# Type-checks and tests the server against a throwaway Postgres, and builds the client, on every push and PR.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: colab
+          POSTGRES_PASSWORD: colab
+          POSTGRES_DB: colab_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U colab"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://colab:colab@localhost:5432/colab_test
+      PRISMA_HIDE_UPDATE_MESSAGE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci --workspace packages/server --include-workspace-root
+      - run: npx prisma generate --schema packages/server/prisma/schema.prisma
+      - run: npm run type-check --workspace packages/server
+      - run: npm test --workspace packages/server
+
+  client:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci --workspace packages/client --workspace packages/shared --include-workspace-root
+      - run: npm run build --workspace packages/client
