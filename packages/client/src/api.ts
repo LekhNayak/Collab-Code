@@ -66,6 +66,31 @@ export async function cloneRepository(repoUrl: string, workspaceId: string) {
     return res.json();
 }
 
+export interface SearchMatch {
+    line: number;
+    column: number;
+    length: number;
+    preview: string;
+    previewStart: number;
+}
+export interface SearchResponse {
+    files: Array<{ path: string; matches: SearchMatch[] }>;
+    totalMatches: number;
+    truncated: boolean;
+}
+
+export async function searchWorkspace(
+    workspaceId: string,
+    query: string,
+    options: { regex: boolean; matchCase: boolean },
+    signal?: AbortSignal,
+): Promise<SearchResponse> {
+    const params = new URLSearchParams({ q: query, regex: options.regex ? '1' : '0', case: options.matchCase ? '1' : '0' });
+    const res = await fetch(`${API_BASE}/git/search/${workspaceId}?${params}`, { signal });
+    if (!res.ok) throw new Error((await res.json()).error);
+    return res.json();
+}
+
 export async function getFileTree(workspaceId: string) {
     const res = await fetch(`${API_BASE}/git/tree/${workspaceId}`);
     if (!res.ok) throw new Error((await res.json()).error);
@@ -152,14 +177,28 @@ export interface ExecutionResult {
     executionTime?: number;
 }
 
-export async function executeCode(code: string, language: string, stdin?: string): Promise<ExecutionResult> {
+// Which workspace file is being run, so the server can send the files next to it (multi-file programs)
+export interface RunSource {
+    workspaceId: string;
+    path: string;
+}
+
+export async function executeCode(code: string, language: string, stdin?: string, source?: RunSource): Promise<ExecutionResult> {
     const res = await fetch(`${API_BASE}/execute/run/direct`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code, language, stdin }),
+        body: JSON.stringify({ code, language, stdin, ...source }),
     });
     if (!res.ok) throw new Error((await res.json()).error);
     return res.json();
+}
+
+// The files next to a workspace file that a run would include, for a run that happens in the browser
+export async function getRunCompanions(source: RunSource, language: string): Promise<Array<{ file: string; code: string }>> {
+    const params = new URLSearchParams({ workspaceId: source.workspaceId, path: source.path, language });
+    const res = await fetch(`${API_BASE}/execute/companions?${params}`);
+    if (!res.ok) throw new Error((await res.json()).error);
+    return (await res.json()).files;
 }
 
 export async function executeCodeQueued(code: string, language: string, stdin?: string): Promise<string> {
@@ -583,11 +622,11 @@ export async function getExamLogs(examId: string): Promise<ExamLog[]> {
     return res.json();
 }
 
-export async function executeExamCode(examId: string, code: string, language: string, stdin?: string): Promise<ExecutionResult> {
+export async function executeExamCode(examId: string, code: string, language: string, stdin?: string, source?: RunSource): Promise<ExecutionResult> {
     const res = await fetch(`${API_BASE}/exam/${examId}/execute`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code, language, stdin }),
+        body: JSON.stringify({ code, language, stdin, ...source }),
     });
     if (!res.ok) throw new Error((await res.json()).error);
     return res.json();

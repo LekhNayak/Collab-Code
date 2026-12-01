@@ -1,9 +1,12 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
-import { executeCode, executeExamCode, type ExecutionResult } from '../api';
+import { executeCode, executeExamCode, getRunCompanions, type ExecutionResult } from '../api';
+import { BrowserRunUnavailable, browserLanguage, runInBrowser, runWhere, setRunWhere } from '../run/browserRun';
 
 interface TerminalProps {
     id: string;
     examId?: string;
+    // The workspace the active file belongs to: lets a run include the files next to it (imports, data files)
+    workspaceId?: string;
     activeFile?: string;
     // Reads the active file's live editor content at the moment a command runs
     getActiveCode?: () => string;
@@ -56,6 +59,7 @@ const CMD_LANG_MAP: Record<string, string> = {
 export default function Terminal({
     id,
     examId,
+    workspaceId,
     activeFile,
     getActiveCode,
     activeLanguage,
@@ -92,6 +96,27 @@ export default function Terminal({
         setLines(prev => [...prev, ...newLines]);
     }, []);
 
+    // Output that arrives in pieces while a program runs: a piece without a final newline leaves its line open
+    // for the next piece of the same stream
+    const openStream = useRef<TerminalLine['type'] | null>(null);
+    const streamText = useCallback((type: TerminalLine['type'], text: string) => {
+        const parts = text.split('\n');
+        const continues = openStream.current === type;
+        if (text.endsWith('\n')) parts.pop();
+        openStream.current = text.endsWith('\n') ? null : type;
+        setLines(prev => {
+            const next = prev.slice();
+            let from = 0;
+            if (continues && parts.length && next.length) {
+                const last = next[next.length - 1];
+                next[next.length - 1] = { ...last, content: last.content + parts[0] };
+                from = 1;
+            }
+            for (let i = from; i < parts.length; i++) next.push({ type, content: parts[i] });
+            return next;
+        });
+    }, []);
+
     // Resolve relative path to absolute workspace path
     const resolvePath = useCallback((inputPath: string): string => {
         if (inputPath.startsWith('/')) return inputPath;
@@ -104,27 +129,47 @@ export default function Terminal({
         setIsRunning(true);
 
         try {
-            let result: ExecutionResult;
-            if (examId) {
-                result = await executeExamCode(examId, code, language);
-            } else {
-                result = await executeCode(code, language);
+            // Always the active file's code, so the files next to it are the ones it can import
+            const source = workspaceId && activeFile ? { workspaceId, path: activeFile } : undefined;
+            // Exams always run on the server: every run there is logged
+            const inBrowser = !examId && runWhere() === 'browser' ? browserLanguage(language) : undefined;
+            let result: ExecutionResult | null = null;
+            if (inBrowser) {
+                try {
+                    const files = source ? await getRunCompanions(source, language).catch(() => []) : [];
+                    const filename = activeFile?.split('/').pop() || (inBrowser === 'python' ? 'main.py' : 'main.js');
+                    openStream.current = null;
+                    result = await runInBrowser({ language: inBrowser, code, filename, files }, {
+                        onLoading: () => appendLine('system', 'Loading Python in your browser (first run only)...'),
+                        onOutput: (stream, text) => streamText(stream === 'stdout' ? 'output' : 'error', text),
+                    });
+                    openStream.current = null;
+                    if (result.error) appendLine('error', result.error);
+                } catch (err) {
+                    if (!(err instanceof BrowserRunUnavailable)) throw err;
+                    appendLine('system', `Couldn't run in the browser (${err.message}). Running on the server instead.`);
+                }
             }
-
-            if (result.stdout) appendMultiLine('output', result.stdout);
-            if (result.stderr) appendMultiLine('error', result.stderr);
-            if (result.error) appendLine('error', result.error);
+            if (!result) {
+                result = examId
+                    ? await executeExamCode(examId, code, language, undefined, source)
+                    : await executeCode(code, language, undefined, source);
+                if (result.stdout) appendMultiLine('output', result.stdout);
+                if (result.stderr) appendMultiLine('error', result.stderr);
+                if (result.error) appendLine('error', result.error);
+            }
 
             const exitInfo = result.exitCode !== undefined ? ` | exit: ${result.exitCode}` : '';
             const timeInfo = result.executionTime ? ` | ${result.executionTime}ms` : '';
-            appendLine('system', `─── ${result.status}${exitInfo}${timeInfo} ───`);
+            const whereInfo = result.jobId.startsWith('browser-') ? ' | in browser' : '';
+            appendLine('system', `─── ${result.status}${exitInfo}${timeInfo}${whereInfo} ───`);
         } catch (err: any) {
             appendLine('error', `Execution failed: ${err.message}`);
-            appendLine('system', 'Make sure Docker services are running (docker-compose up -d)');
+            appendLine('system', 'The code runner may be busy or unreachable. Try again in a moment.');
         } finally {
             setIsRunning(false);
         }
-    }, [appendLine, appendMultiLine]);
+    }, [appendLine, appendMultiLine, streamText, examId, workspaceId, activeFile]);
 
     const handleCommand = useCallback(async (cmd: string) => {
         appendLine('input', `$ ${cmd}`);
@@ -153,6 +198,7 @@ export default function Terminal({
             appendLine('system', '    python <file>       Run with Python');
             appendLine('system', '    node <file>         Run with Node.js');
             appendLine('system', '    go / java / rust    Run with other langs');
+            appendLine('system', '    runner [browser|server]  Where Python and JavaScript run');
             appendLine('system', '');
             appendLine('system', '  Other:');
             appendLine('system', '    clear / cls         Clear terminal');
@@ -349,6 +395,22 @@ export default function Terminal({
             return;
         }
 
+        if (lower === 'runner' || lower.startsWith('runner ')) {
+            const choice = lower.split(/\s+/)[1];
+            if (choice === 'browser' || choice === 'server') {
+                setRunWhere(choice);
+            } else if (choice) {
+                appendLine('error', 'Usage: runner browser | runner server');
+                return;
+            }
+            appendLine('output', examId
+                ? 'Runs in this exam happen on the server.'
+                : runWhere() === 'browser'
+                    ? 'Python and JavaScript run in your browser; other languages on the server. "runner server" to change.'
+                    : 'Everything runs on the server. "runner browser" to run Python and JavaScript in your browser.');
+            return;
+        }
+
         if (lower === 'lang') {
             appendLine('output', `Language: ${activeLanguage || 'none'}`);
             appendLine('output', `File: ${activeFile || 'none'}`);
@@ -373,7 +435,7 @@ export default function Terminal({
         }
 
         appendLine('error', `Unknown command: "${cmdName}". Type "help" for commands.`);
-    }, [appendLine, appendMultiLine, runCode, getActiveCode, activeLanguage, activeFile, cwd, resolvePath, onCreateFile, onDeleteFile, onMoveFile, onReadFile, onListFiles]);
+    }, [appendLine, appendMultiLine, runCode, getActiveCode, activeLanguage, activeFile, examId, cwd, resolvePath, onCreateFile, onDeleteFile, onMoveFile, onReadFile, onListFiles]);
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();

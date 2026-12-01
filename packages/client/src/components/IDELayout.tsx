@@ -36,6 +36,7 @@ import { getLanguageFromFilename } from '../editorLanguages';
 import { createCursorStore } from '../cursorStore';
 import { useEventTopic } from '../events';
 import StatusBar from './StatusBar';
+import SearchPanel from './SearchPanel';
 import Terminal from './Terminal';
 import GitPanel from './GitPanel';
 import ExtensionPanel from './ExtensionPanel';
@@ -810,6 +811,13 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
         });
     }, [tabs]);
 
+    // A search result: open its file (as from the tree) and put the cursor on the match
+    const [reveal, setReveal] = useState<{ path: string; line: number; column: number; key: number } | null>(null);
+    const openSearchResult = useCallback((path: string, line: number, column: number) => {
+        handleFileSelect({ name: path.split('/').pop() || path, path, type: 'file' });
+        setReveal({ path, line, column, key: Date.now() });
+    }, [handleFileSelect]);
+
     const handleTabClose = useCallback((path: string) => {
         setTabs((prev) => {
             const newTabs = prev.filter((t) => t.path !== path);
@@ -1226,9 +1234,7 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
                                 )
                             )}
                             {activePanel === 'search' && (
-                                <div style={{ padding: '8px 12px', color: 'var(--text-secondary)' }}>
-                                    Search coming soon...
-                                </div>
+                                <SearchPanel workspaceId={workspaceId} onOpen={openSearchResult} />
                             )}
                             {activePanel === 'git' && (
                                 <GitPanel
@@ -1328,6 +1334,7 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
                                         examId={resolvedExamId || undefined}
                                         onCursorChange={handleCursorChange}
                                         onAlert={setEditorAlert}
+                                        reveal={reveal}
                                     />
                                 </Suspense>
                                 {!activeYText && (
@@ -1443,6 +1450,7 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
                                         <Terminal
                                             id={t.id}
                                             examId={isExamMode ? resolvedExamId || undefined : undefined}
+                                            workspaceId={workspaceId}
                                             activeFile={activeTab}
                                             getActiveCode={getActiveCode}
                                             activeLanguage={activeLanguage}
