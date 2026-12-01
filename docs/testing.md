@@ -30,6 +30,7 @@ What it covers:
 | `execution.test.ts` | The Wandbox rate gate (judging's guaranteed share, cancellation, the waiting limit), input limits, and a Piston reached through an ngrok-style tunnel |
 | `http.test.ts` | `/healthz` without database access, metrics access, auth messages, body limits, exact tab-switch counting under concurrent requests (exams and contests), exam log previews, session filtering |
 | `ws.test.ts` | Who may open which WebSocket, and blocks, removals and the end of a contest reaching editors that are already open |
+| `collab.test.ts` | The document server and autosave: edits not echoed to their author, read-only edits dropped, saving to disk and Postgres, the disk winning over stale content, a slow database not blocking the workspace or reverting newer edits, deletes not undone by a save in flight, and the last edits saved on shutdown |
 | `events.test.ts` | Who may subscribe to which events topic, and real actions (a block, a contest ending, an exam join) reaching the right subscribers |
 | `rooms.test.ts` | The room access cache: repeated checks answered from memory, and every role change seen immediately |
 | `workspace.test.ts` | Restoring a wiped workspace in size-limited batches, streamed downloads, refusing zip bombs |
