@@ -4,7 +4,7 @@
 
 In December 2026 the project was re-architected for speed and scale, still on free hosting (Vercel, Render free, Neon free, Wandbox), without losing a feature. This page records what changed, how it was checked, and what remains.
 
-**Status:** phases 0 to 6 are done, merged into `main` and deployed. Phase 7 is left, plus a few smaller items below.
+**Status:** phases 0 to 7 are done and merged into `main`. What's left is a few smaller items, listed below.
 
 | Phase | What | Status |
 |---|---|---|
@@ -15,7 +15,7 @@ In December 2026 the project was re-architected for speed and scale, still on fr
 | 4 | Document server and saving | Done |
 | 5 | Execution: batch judging, browser runs, search, multi-file runs | Done |
 | 6 | Go runner agent | Done (no runner started in production yet) |
-| 7 | Platform upgrades: Node 24, Prisma 7, tini | **Not started** |
+| 7 | Platform upgrades: Node 24, tini, CPU-time SQL limits | Done (Prisma 7 measured and deferred) |
 
 Decisions that stay: no Oracle Cloud; Go only for the code runner (the API and real-time server stay TypeScript); a self-hosted Piston, including one behind ngrok, must keep working with nothing but `PISTON_URL`; everything runs on free plans.
 
@@ -23,7 +23,7 @@ Decisions that stay: no Oracle Cloud; Go only for the code runner (the API and r
 
 ### Phase 0: safety net
 
-- **Tests.** A vitest and supertest suite against a local Postgres. It now has 80 tests in 9 files, covering the risky parts: WebSocket access, saving, rooms, exams, contests, the judge, execution, files and Git. See [Testing](testing.md).
+- **Tests.** A vitest and supertest suite against a local Postgres. It now has 83 tests in 10 files, covering the risky parts: WebSocket access, saving, rooms, exams, contests, the judge, execution, files and Git. See [Testing](testing.md).
 - **Local Postgres** in `docker-compose.yml`, so local development no longer shares the production judge queue.
 - **`/internal/metrics`** (token-protected): event-loop lag, memory, sockets by kind, database queries per minute, runs by backend, save times, connected runners.
 - **Manual UI checklist** in [Testing](testing.md), extended in every phase.
@@ -93,9 +93,56 @@ Decisions that stay: no Oracle Cloud; Go only for the code runner (the API and r
 - **Interactive terminal:** output appears as the program prints it, typing reaches `input()`, Ctrl+D ends the input and Ctrl+C stops the program.
 - See [Runners](runner.md).
 
+### Phase 7: platform upgrades
+
+- **Node 24** (was Node 20) in the server image, CI and the deploy workflow.
+  - Node 20 has been out of support since April 2026.
+  - Measured on 1 CPU against local Postgres: roughly **1.5 to 2 times the requests per second** (285 to 295 instead of 137 to 195), with lower latency.
+- **tini as PID 1.**
+  - It passes Render's SIGTERM on to Node, which saves open documents and exits cleanly. Checked: `docker stop` takes 0.4 s, with exit code 0.
+  - It also cleans up child processes that exit.
+- **Heap cap:** `--max-old-space-size=384`, so Node collects garbage harder before it nears the free plan's 512 MB.
+- **Smaller image:** 132 MB (was 143 MB), because npm's cache is no longer kept in it.
+- **SQL time limits use CPU time.**
+  - The worker times a query with its own thread's CPU (`process.threadCpuUsage()`).
+  - The main thread kills a job only once it has used its CPU budget (`worker.cpuUsage()`), with a real-time cap of 10 times the budget.
+  - Waiting for the CPU no longer counts. On Render's 0.1 CPU, a query needing 0.5 s of CPU used to get TLE under a 1 s limit (4.4 s of real time); now it's OK, timed at 309 ms.
+
+#### Prisma 7: measured, then deferred
+
+The plan was Prisma 7 with the `pg` adapter, for "lower memory and a faster cold start". It was built and passed all tests. The measurements showed the opposite, so the server stays on Prisma 5.22.
+
+All figures are for Node 24, at 0.1 CPU (as on Render's free plan) unless marked:
+
+| | Prisma 5 | Prisma 7 (small query planner) |
+|---|---|---|
+| Container memory, idle | 40 MB | 56 to 59 MB |
+| JavaScript heap in use | 19 MB | 29 to 35 MB |
+| Boot to healthy | 5.3 to 5.6 s | 9.5 to 10.2 s |
+| Requests per second | 19 to 23 | 22 |
+| Requests per second (1 CPU) | 285 to 295 | 293 to 309 |
+
+Why it's heavier:
+
+- Prisma 7's query planner is WebAssembly, loaded from a base64 string inside Node's heap.
+- Its client and the `pg` adapter take about 1.7 s to load at 0.1 CPU, against 0.6 s for Prisma 5's native engine.
+- The default "fast" planner is bigger still: about 64 MB of container memory.
+
+**When to revisit:** when Prisma 5 stops working on a Node version we need, or when a Prisma release fixes the start-up cost. The upgrade is about an hour:
+
+1. Install `prisma`, `@prisma/client` and `@prisma/adapter-pg` at 7.x.
+2. In the generator, set `provider = "prisma-client"`, `output = "../src/generated/prisma"`, `moduleFormat = "cjs"` and `compilerBuild = "small"`.
+3. Add `prisma.config.ts` (with `url: process.env.DATABASE_URL ?? ''`) and remove `url` from the schema.
+4. Create the client with `new PrismaClient({ adapter: new PrismaPg({ connectionString, max, connectionTimeoutMillis: 15000, idleTimeoutMillis: 60000 }) })`.
+5. Replace `$use` with a `$extends({ query: { $allOperations } })` counter.
+6. Import types from `src/generated/prisma/client`.
+7. Pass `Buffer` values to `Bytes` fields as `Uint8Array<ArrayBuffer>`.
+8. Use `migrate reset --force` without the removed flags. Prisma 7 refuses to reset a database when run by an AI agent unless the user consents.
+9. Remove `openssl` and the `.prisma` copy from the Dockerfile.
+
 ## How it was checked
 
-- **Server:** 80 automated tests against Postgres, run on every push (CI).
+- **Server:** 83 automated tests against Postgres, run on every push (CI).
 - **Runner:** Go tests on Linux as root, in CI and locally, with cgroups, without cgroups, and in plain mode. They cover limits, signals, isolation, streaming, typing and cancelling.
 - **End to end:** the real server and the real runner container, 29 checks:
   - all 9 languages
@@ -128,13 +175,6 @@ Decisions that stay: no Oracle Cloud; Go only for the code runner (the API and r
 - [ ] **Check that `JWT_SECRET` on Render is a long random string.**
 - [ ] If a screenshot of `.env` was shared anywhere, **reset the Neon password** and update the GitHub secret and Render.
 
-### Phase 7: platform upgrades (not started)
-
-- **Node 24** (from Node 20) in the server's Docker image. This also gives per-thread CPU time for SQL time limits.
-- **Prisma 7** with the `pg` adapter (no Rust query engine) for lower memory and a faster cold start, keeping CommonJS output.
-- **tini** as the container's init process.
-- Measure memory (RSS) before and after on `/internal/metrics`.
-
 ### Smaller items not done
 
 | Item | Why it's not done yet |
@@ -157,7 +197,7 @@ Decisions that stay: no Oracle Cloud; Go only for the code runner (the API and r
 
 ## Where the work is
 
-- **Branch:** `perf/rearchitecture`, which is the same as `main` now.
+- **Branch:** everything is merged into `main`.
 - **Plan:** the phased plan this followed, with the reasoning for each decision.
 - **Guides:**
   - [Architecture](architecture.md)

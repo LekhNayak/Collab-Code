@@ -34,6 +34,7 @@ What it covers:
 | `events.test.ts` | Who may subscribe to which events topic, and real actions (a block, a contest ending, an exam join) reaching the right subscribers |
 | `rooms.test.ts` | The room access cache: repeated checks answered from memory, and every role change seen immediately |
 | `runners.test.ts` | Runner agents (a fake one in the test): token checks, runs going to the least busy runner, languages no runner has, contests pinned to a runner, submissions waiting while it's offline and going back to the queue when it drops, a Wandbox contest staying on Wandbox, and the terminal's run socket (streamed output, typing, stopping) |
+| `sql.test.ts` | SQL problems' time limits: a query timed by its CPU use, runaway queries stopped (two at once) and the pool working again afterwards |
 | `workspace.test.ts` | Restoring a wiped workspace in size-limited batches, search (case, regular expressions, skipped folders and binary files), which files a multi-file run includes and who gets them, streamed downloads, refusing zip bombs |
 
 ## Checking the UI by hand

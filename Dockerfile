@@ -1,5 +1,5 @@
 # ─── Build stage ─────────────────────────────────────────────────────────────
-FROM node:20-alpine AS builder
+FROM node:24-alpine AS builder
 
 WORKDIR /app
 
@@ -22,9 +22,11 @@ RUN cd packages/server && npx prisma generate
 RUN cd packages/server && npx tsc
 
 # ─── Production stage ────────────────────────────────────────────────────────
-FROM node:20-alpine AS runner
+FROM node:24-alpine AS runner
 
-RUN apk add --no-cache openssl
+# openssl: Prisma's query engine. tini: runs as PID 1, passes SIGTERM on to Node (which saves open documents
+# before exiting) and reaps child processes that exit.
+RUN apk add --no-cache openssl tini
 
 WORKDIR /app
 
@@ -33,7 +35,7 @@ COPY packages/shared/package.json ./packages/shared/
 COPY packages/server/package.json ./packages/server/
 
 # Install production deps only
-RUN npm ci --omit=dev
+RUN npm ci --omit=dev && npm cache clean --force
 
 # Compiled server + Prisma schema
 COPY --from=builder /app/packages/server/dist ./packages/server/dist
@@ -53,5 +55,9 @@ EXPOSE 3001
 
 ENV NODE_ENV=production
 ENV DATA_DIR=/data
+# Render's free plan has 512 MB. Collect garbage harder before the heap gets near that, leaving room for
+# buffers, Prisma's engine, WebAssembly (SQL judging) and the worker threads.
+ENV NODE_OPTIONS=--max-old-space-size=384
 
+ENTRYPOINT ["/sbin/tini", "--"]
 CMD ["sh", "start.sh"]

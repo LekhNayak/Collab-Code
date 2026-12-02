@@ -25,8 +25,8 @@ importLegacySessions().catch(err => console.error('[Init] Failed to import legac
 loadCustomExtensions().catch(err => console.error('[Init] Failed to load custom extensions:', err));
 startJudge();
 
-// Save open documents before exiting. The server runs as PID 1 in the container (exec in start.sh),
-// so without a handler SIGTERM is ignored and the platform eventually SIGKILLs it mid-edit.
+// Save open documents before exiting. In the container, tini (PID 1) passes the platform's SIGTERM on to
+// this process; without a handler Node would exit at once, mid-edit.
 const SHUTDOWN_TIMEOUT_MS = 20000;
 let shuttingDown = false;
 const shutdown = async (signal: string) => {
