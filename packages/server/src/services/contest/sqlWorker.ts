@@ -1,5 +1,5 @@
 // Worker thread for SQL problems (see sqlRunner.ts): one job at a time, each on a fresh in-memory
-// SQLite database. The main thread terminates this worker when a job runs past its deadline.
+// SQLite database. The main thread terminates this worker when a job uses more than its CPU budget.
 
 import { parentPort } from 'worker_threads';
 import { performance } from 'perf_hooks';
@@ -8,6 +8,16 @@ import type { Database, SqlJsStatic, SqlValue as RawValue, Statement } from 'sql
 import type { SqlJob, SqlJobResult, SqlRun, NamedSqlTable } from './sqlRunner';
 import type { SqlTable, SqlValue } from './verdict';
 import { registerMysqlFunctions, mysqlSchemaToSqlite } from './mysqlCompat';
+
+// A query's time is this thread's CPU time (Node 23.9+), not the clock: on a shared or throttled CPU (Render's
+// free plan gives the whole server a tenth of one) waiting for the CPU would otherwise count as running.
+// Falls back to the clock on older Node.
+const clock: () => number = typeof process.threadCpuUsage === 'function'
+    ? () => {
+        const usage = process.threadCpuUsage();
+        return (usage.user + usage.system) / 1000;
+    }
+    : () => performance.now();
 
 const PAGE_SIZE = 4096;
 // SQLite reports running into the caps below with these messages
@@ -94,14 +104,14 @@ function handle(SQL: SqlJsStatic, job: SqlJob): Omit<SqlJobResult, 'id' | 'exter
         }
         if (job.mode === 'dump') return { tables: dumpTables(db, job.maxRows) };
 
-        const start = performance.now();
+        const start = clock();
         try {
             const table = runQuery(db, job.query, job.maxRows, job.maxBytes);
-            const timeMs = Math.round(performance.now() - start);
+            const timeMs = Math.round(clock() - start);
             if (timeMs > job.timeLimitMs) return { run: { kind: 'tle', table: null, timeMs } };
             return { run: { kind: 'ok', table, timeMs } };
         } catch (err) {
-            return { run: failure(err, Math.round(performance.now() - start)) };
+            return { run: failure(err, Math.round(clock() - start)) };
         }
     } catch (err) {
         return { run: { kind: 'ie', table: null, timeMs: null, message: message(err) } };

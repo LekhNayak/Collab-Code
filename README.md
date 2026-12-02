@@ -200,7 +200,7 @@ The repository is an npm workspaces monorepo: `packages/client`, `packages/serve
 
 ## Quick start
 
-You need Node.js 20.19+ or 22.12+, and a PostgreSQL database (14+, or a free [Neon](https://neon.tech/) one).
+You need Node.js 22.12+ (24 recommended; production runs 24), and a PostgreSQL database (14+, or a free [Neon](https://neon.tech/) one).
 
 ```bash
 git clone https://github.com/LekhNayak/Collab-Code.git

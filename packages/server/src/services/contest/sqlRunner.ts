@@ -2,8 +2,9 @@
 //
 // Every job gets a fresh in-memory database: the organizer's schema, then the test's data, then the
 // participant's (or reference) query.
-//  - time: the worker times the query itself; a job still running at its deadline is killed with its
-//    worker (a runaway WITH RECURSIVE can't be interrupted any other way) and a new worker starts
+//  - time: CPU time, so a busy or throttled server doesn't turn a fast query into a TLE. The worker times the
+//    query with its own thread's CPU; a job that has used its whole CPU budget is killed with its worker
+//    (a runaway WITH RECURSIVE can't be interrupted any other way) and a new worker starts
 //  - memory: SQLite's heap and the database size are capped inside the worker. WebAssembly memory
 //    never shrinks, so a worker that grew past RECYCLE_AT_BYTES is replaced after its job.
 //  - no file system or network: the database lives in WebAssembly memory
@@ -18,6 +19,10 @@ const RECYCLE_AT_BYTES = 96 * 1024 * 1024;
 // Loading the schema and data, plus messaging, before the query's own clock starts
 const SETUP_ALLOWANCE_MS = 2_000;
 const DUMP_TIME_LIMIT_MS = 3_000;
+// Deadlines are CPU time. Waiting for the CPU doesn't count, but a job never holds its worker for more than
+// this many times its deadline in real time (and at most MAX_WALL_MS, unless the deadline itself is longer).
+const WALL_CAP_FACTOR = 10;
+const MAX_WALL_MS = 60_000;
 
 export const SQL_MEMORY_LIMIT_MB = 32;
 export const SQL_MAX_TIME_LIMIT_MS = 5_000;
@@ -136,15 +141,41 @@ function spawn() {
     });
 }
 
+// The worker's CPU time so far in ms (Node 24 reads it from this thread, even while the worker is busy), or
+// null where that isn't available
+async function workerCpuMs(worker: Worker): Promise<number | null> {
+    if (typeof worker.cpuUsage !== 'function') return null;
+    try {
+        const usage = await worker.cpuUsage();
+        return (usage.user + usage.system) / 1000;
+    } catch {
+        return null;
+    }
+}
+
 function dispatch(entry: PoolWorker, pending: Pending) {
     const id = ++nextJobId;
-    const timer = setTimeout(() => {
-        if (entry.current?.id !== id) return;
+    const started = Date.now();
+    const cpuAtStart = workerCpuMs(entry.worker);
+    const wallCapMs = Math.min(pending.deadlineMs * WALL_CAP_FACTOR, Math.max(MAX_WALL_MS, pending.deadlineMs));
+    const kill = () => {
         entry.current = null;
         retire(entry);
         pending.resolve({ run: { kind: 'tle', table: null, timeMs: null } });
         pump();
-    }, pending.deadlineMs);
+    };
+    // At the deadline, kill the job only if it has really used that much CPU; if it was mostly waiting for the
+    // CPU, look again once the rest of its budget could be used up
+    const check = async () => {
+        if (entry.current?.id !== id) return;
+        const [before, now] = await Promise.all([cpuAtStart, workerCpuMs(entry.worker)]);
+        if (entry.current?.id !== id) return;
+        const remainingCpuMs = before === null || now === null ? 0 : pending.deadlineMs - (now - before);
+        const remainingWallMs = wallCapMs - (Date.now() - started);
+        if (remainingCpuMs <= 0 || remainingWallMs <= 0) return kill();
+        entry.current.timer = setTimeout(() => void check(), Math.max(50, Math.min(remainingCpuMs, remainingWallMs)));
+    };
+    const timer = setTimeout(() => void check(), pending.deadlineMs);
     entry.current = { ...pending, id, timer };
     entry.worker.postMessage({ ...pending.job, id });
 }

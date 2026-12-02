@@ -64,4 +64,4 @@ Organizers may write the schema in MySQL syntax. `AUTO_INCREMENT`, `SERIAL`, `EN
 
 Still different from MySQL: `5 / 2` is `2` (integer division), text `=` is case-sensitive, and `INTERVAL`, `GROUP_CONCAT(… SEPARATOR …)`, `DIV`, `<=>` and `@variables` aren't supported. The arena lists this under **SQL dialect notes**.
 
-**Engine:** SQLite (sql.js, WebAssembly) in a pool of worker threads, so SQL judging takes milliseconds and never uses Wandbox or Piston. Every run gets a fresh in-memory database with no file system or network access. Time limits go up to 5 s. A query past its limit is stopped (`TLE`), more than 32 MB of memory is `MLE`, and more than 10,000 rows or 1 MB of result is `OLE`.
+**Engine:** SQLite (sql.js, WebAssembly) in a pool of worker threads, so SQL judging takes milliseconds and never uses Wandbox or Piston. Every run gets a fresh in-memory database with no file system or network access. Time limits go up to 5 s and count the query's CPU time, so a busy server doesn't turn a fast query into a `TLE`. A query past its limit is stopped (`TLE`), more than 32 MB of memory is `MLE`, and more than 10,000 rows or 1 MB of result is `OLE`.
