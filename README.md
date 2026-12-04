@@ -18,32 +18,38 @@ Write code together in the browser, run judged coding contests, and hold proctor
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/collab-light.png">
-  <img src="docs/screenshots/collab-dark.png" alt="A collab room. Ravi and Leo have named cursors in a Python file, the Collaborators panel shows each person's role and one pending request, and the terminal shows the program's output." width="100%">
+  <img src="docs/screenshots/collab-dark.png" alt="A collab room. Ravi and Leo have named cursors in a Python route planner, the Collaborators panel shows each person's role and one pending join request, and the terminal is in the middle of an interactive run: the program asked From and To, printed Pune to Nashik to Indore, 11 h 20 min, and is waiting for the next input." width="100%">
 </picture>
 
-<p align="center"><em>A collab room: live cursors, roles, a join request, and the terminal.</em></p>
+<p align="center"><em>A collab room: live cursors, roles, a join request, and a program you can type into.</em></p>
 
 <table>
   <tr>
     <td width="50%">
       <picture>
         <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/hub-light.png">
-        <img src="docs/screenshots/hub-dark.png" alt="The Hub, with cards for collaborating, contests and exams, and a list of recently opened rooms.">
+        <img src="docs/screenshots/hub-dark.png" alt="The Hub, with cards for collaborating, contests and exams, and a GitHub import.">
       </picture>
       <p align="center"><em>The Hub</em></p>
     </td>
     <td width="50%">
-      <img src="docs/screenshots/contest-arena.png" alt="A contest problem beside the editor. The submission is partially accepted: four of six tests passed, with one wrong answer and one time limit exceeded.">
-      <p align="center"><em>Contest arena: a verdict for every test</em></p>
+      <img src="docs/screenshots/search.png" alt="The search panel: a search for Indore finds three lines in roads.py, next to the open planner.py with Ravi's and Leo's cursors.">
+      <p align="center"><em>Search across the workspace</em></p>
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <img src="docs/screenshots/contest-monitor.png" alt="The contest organizer's monitor, with the leaderboard, two participants' code shown live, recent submissions and an activity log.">
-      <p align="center"><em>Contest monitor</em></p>
+      <img src="docs/screenshots/contest-arena.png" alt="A contest problem beside the editor. The submission is partially accepted: four of six tests passed, with one wrong answer and one time limit exceeded.">
+      <p align="center"><em>Contest arena: a verdict for every test</em></p>
     </td>
     <td width="50%">
-      <img src="docs/screenshots/exam-monitor.png" alt="The exam monitor, with four students' code shown live, one of them blocked after three tab switches, and an event log.">
+      <img src="docs/screenshots/contest-monitor.png" alt="The contest organizer's monitor, with the leaderboard, Omar's and Priya's code shown live, recent submissions with their verdicts, and an activity log.">
+      <p align="center"><em>Contest monitor</em></p>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2">
+      <img src="docs/screenshots/exam-monitor.png" alt="The exam monitor, with four students' code shown live, Arjun blocked after three tab switches, and an event log with runs, a fullscreen exit and a paste alert.">
       <p align="center"><em>Exam monitor</em></p>
     </td>
   </tr>
@@ -106,10 +112,8 @@ flowchart LR
     app <-->|"room events"| ws
     app -->|"HTTPS + JWT"| rest
 
-    ws -->|"autosave"| disk
-    ws -->|"autosave"| pg
-    rest --> disk
-    rest --> pg
+    ws -->|"autosave"| storage
+    rest --> storage
     rest <-->|"clone, push, pull"| github
     rest -->|"run"| runner
     judge <-->|"queue, results"| pg
@@ -151,8 +155,7 @@ The `Submission` table is the queue, so a restart loses nothing. A judge claims 
 
 ```mermaid
 flowchart TB
-    submit["Participant submits"] --> queued["QUEUED"]
-    queued -->|"one judge claims it"| running["RUNNING"]
+    queued["QUEUED<br/>participant submitted"] -->|"one judge claims it"| running["RUNNING"]
     running -.->|"server restarted,<br/>or silent for 2 minutes"| queued
     running -->|"code problem"| runner["The contest's backend<br/>runners, Piston or Wandbox"]
     running -->|"SQL problem"| sqlite["SQLite worker<br/>fresh in-memory database"]

@@ -98,7 +98,7 @@ SQL contest problems run on SQLite inside the server and use neither Wandbox nor
 | Command | What it does |
 |---|---|
 | `run` | Runs the open file, with the files next to it |
-| `python <file>`, `node <file>`, `go <file>` and so on | Runs a file with that language |
+| `python`, `node`, `go` and so on | Runs the open file with that language. A file name after the command is only shown as the label: open the file you want to run first. |
 | `ls`, `cd`, `pwd`, `cat` | Look around the workspace |
 | `touch`, `mkdir`, `rm`, `mv` | Change files. Needs edit access in a collab room. |
 | `runner`, `runner browser`, `runner server` | Shows or changes where Python and JavaScript run |
