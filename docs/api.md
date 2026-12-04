@@ -107,9 +107,9 @@ Except for `/auth/register`, `/auth/login`, `/auth/guest`, `/healthz` and `/inte
 |---|---|
 | `POST /execute/run/direct` | Runs code and returns the result. With `workspaceId` and `path`, Python and JavaScript runs include [the files next to it](code-execution.md#programs-with-several-files). |
 | `GET /execute/companions?workspaceId&path&language` | The files a run of that file would include, for runs in the browser. |
+| `POST /execute/run`, `GET /execute/result/:jobId` | Runs code as a job, then fetches its result. |
 
 The terminal's interactive runs use the run socket (see below); `GET /internal/metrics` lists connected runners.
-| `POST /execute/run`, `GET /execute/result/:jobId` | Runs code as a job, then fetches its result. |
 
 ## WebSocket
 

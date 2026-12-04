@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://collabcode.lekh.online">
-    <img src="docs/brag-new-version-1.jpg" alt="Colab Code. Choose your destination." width="100%">
+    <img src="docs/banner.png" alt="Colab Code: write code together in the browser, run judged coding contests, and hold proctored exams. Beside the title, a collab room with Ravi's and Leo's cursors in a Python file, and a contest verdict of 4 of 6 tests passed." width="100%">
   </a>
 </p>
 
@@ -68,7 +68,9 @@ Write code together in the browser, run judged coding contests, and hold proctor
 - Proctors see every student's code as it's typed, next to an event log.
 
 **The editor**
-- Monaco, the editor behind VS Code, with an in-app terminal that runs nine languages.
+- Monaco, the editor behind VS Code, with an in-app terminal that runs nine languages. With a runner connected, you can type into a running program.
+- Python and JavaScript run in your own browser tab, so they work even when the shared code runner is busy.
+- Search every file in the workspace, with regular expressions and case matching.
 - Git built in: commit, branch, push and pull, without Git installed on the server. Import any public GitHub repository.
 - Upload a folder or ZIP, download the whole workspace, and install editor themes.
 - Light and dark themes. Audited against WCAG 2.2 AA with axe-core, plus manual keyboard and contrast checks.
@@ -200,29 +202,27 @@ The repository is an npm workspaces monorepo: `packages/client`, `packages/serve
 
 ## Quick start
 
-You need Node.js 22.12+ (24 recommended; production runs 24), and a PostgreSQL database (14+, or a free [Neon](https://neon.tech/) one).
+You need Node.js 20.19+ or 22.12+ (production runs 24), and Docker for the local database. Any PostgreSQL 14+ works too: put its URL in `DATABASE_URL`.
 
 ```bash
 git clone https://github.com/LekhNayak/Collab-Code.git
 cd Collab-Code
 npm install
+docker compose up -d --wait postgres
 ```
 
-Create `packages/server/.env`:
-
-```env
-DATABASE_URL="postgresql://user:password@host/dbname?sslmode=require"
-JWT_SECRET="a-long-random-string"
-```
-
-The client needs no setup: `packages/client/.env.development` already points at `http://localhost:3001`.
-
-Create the tables, then start the client and server together:
+Create the server's `.env` from the example (it points at that local database), then create the tables:
 
 ```bash
 cd packages/server
-npx prisma db push
+cp .env.example .env
+npm run db:migrate
 cd ../..
+```
+
+The client needs no setup: `packages/client/.env.development` already points at `http://localhost:3001`. Start the client and server together:
+
+```bash
 npm run dev
 ```
 
