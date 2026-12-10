@@ -36,6 +36,7 @@ export type DocConnection = WebSocket & { readOnly?: boolean };
 export interface Persistence {
     bindState(docName: string, doc: WSSharedDoc): void;
     writeState(docName: string, doc: WSSharedDoc): Promise<void>;
+    applyClientState(doc: WSSharedDoc, update: Uint8Array, origin: unknown): void;
 }
 
 let persistence: Persistence | null = null;
@@ -61,7 +62,8 @@ export class WSSharedDoc extends Y.Doc {
     /** Holds back this connection's writes until the next release */
     hold(conn: DocConnection) {
         const socket: Socket | undefined = (conn as any)._socket;
-        if (BROADCAST_WINDOW_MS <= 0 || this.conns.size <= BATCH_ABOVE || !socket || this.held.has(socket)) return;
+        // (nor while shutting down: the process exits right after the last saves are announced)
+        if (closing || BROADCAST_WINDOW_MS <= 0 || this.conns.size <= BATCH_ABOVE || !socket || this.held.has(socket)) return;
         socket.cork();
         this.held.add(socket);
         this.releaseTimer ??= setTimeout(() => this.release(), Math.max(0, this.releasedAt + BROADCAST_WINDOW_MS - Date.now()));
@@ -130,6 +132,12 @@ function onMessage(conn: DocConnection, doc: WSSharedDoc, message: Uint8Array) {
         const decoder = decoding.createDecoder(message);
         switch (decoding.readVarUint(decoder)) {
             case MESSAGE_SYNC:
+                // A client's state, sent as it connects, goes through persistence: it can carry an old copy of a file
+                if (message[1] === syncProtocol.messageYjsSyncStep2 && persistence) {
+                    decoding.readVarUint(decoder); // the sync message's type
+                    persistence.applyClientState(doc, decoding.readVarUint8Array(decoder), conn);
+                    break;
+                }
                 encoding.writeVarUint(encoder, MESSAGE_SYNC);
                 syncProtocol.readSyncMessage(decoder, encoder, doc, conn);
                 // Only reply when there is something after the message type

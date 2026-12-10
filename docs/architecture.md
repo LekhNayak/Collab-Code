@@ -37,7 +37,7 @@ The document server (`collab/yws.ts`, a trimmed copy of y-websocket's server) se
 
 **After a restart** the disk can also hold a save that nobody was told about. Each autosave records whose edits it contains (`File.stateVector`), so the server can tell that from an outside change: a reconnecting document that has all of those edits wins. If some are missing, it waits up to 20 s (`RECONNECT_GRACE_MS`) for the people who made them, then takes the saved version.
 
-**Old copies.** When everyone has left, the server forgets the document. If someone returns later with their old copy, after the file was loaded afresh for others, the current one is kept.
+**Old copies.** When everyone has left, the server forgets the document. If someone returns later with their old copy, after the file was loaded afresh for others, theirs replaces it only if it is the current text plus their own unsaved typing; otherwise the current one is kept. An untouched old copy is never written over a file that was deleted, or replaced by one the editor can't open.
 
 **Shutdown:** on `SIGTERM` every document connection is paused and new ones are refused (code 1012), so a backlog of typing and cursors can't hold up the saves. Clients keep what they type and send it to the next instance when they reconnect. Then everything is saved: open documents, documents whose last person just left, and every queued database write.
 

@@ -51,10 +51,6 @@ RUN sed -i 's/\r$//' start.sh && chmod +x start.sh
 
 RUN mkdir -p /data
 
-# V8's compiled form of the server and its libraries, built into the image: about 1 s off a cold start at 0.1 CPU
-ENV NODE_COMPILE_CACHE=/app/.compile-cache
-RUN node -e "require('./packages/server/dist/app'); require('./packages/server/dist/socket'); require('module').flushCompileCache(); process.exit(0)"
-
 EXPOSE 3001
 
 ENV NODE_ENV=production

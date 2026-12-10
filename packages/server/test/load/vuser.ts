@@ -164,7 +164,7 @@ export class VUser {
             WebSocketPolyfill: WebSocket as unknown as typeof globalThis.WebSocket,
             disableBc: true, // as the app does
         });
-        if (process.env.LOAD_PRESENCE_ECHO !== '1') stopPresenceEcho(this.provider); // as the app does (=1: the old behaviour)
+        stopPresenceEcho(this.provider); // as the app does
         this.provider.on('status', ({ status }: { status: string }) => {
             if (status === 'connecting') this.connectingAt = performance.now();
             if (status === 'connected') {

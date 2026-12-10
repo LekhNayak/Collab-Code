@@ -40,7 +40,7 @@ The same day, the bugs below were fixed and three things made cheaper:
 
 - **Cursors are no longer echoed.** The browser's y-websocket sent every cursor update it received back to the server, so each move in a room of N people arrived N times (`client/src/collab/presenceEcho.ts`).
 - **Writes are batched in rooms of more than 10**, at most every 25 ms per connection. Smaller rooms send at once, because there the wait costs more than it saves.
-- **Tokens are checked with a prebuilt key** (86 µs down to 15 µs), and the image carries a V8 compile cache (about 1 s less boot at 0.1 CPU).
+- **Tokens are checked with a prebuilt key** (86 µs down to 15 µs).
 
 Server CPU per keystroke with 20 people in a file went from 4.3 ms to 1.8 ms.
 
@@ -165,8 +165,10 @@ Not measured yet. To run it: copy `packages/server/test/load/.env.prod.example` 
 All three are fixed, each with a test in `packages/server/test/collab.test.ts` that failed first.
 
 1. **Edits lost when the server restarted under load.** The old server stored a save no client heard about; the new one took it for an outside change and overwrote the clients' newer text. With 20 typists it lost about half the file in every run. Autosaves now record whose edits they contain (`File.stateVector`, migration `3_file_state_vector`), and shutdown stops reading from sockets so the last saves aren't starved.
-2. **An old copy could replace the room's work.** After everyone left, the file was loaded as a new shared text; someone returning with the old one (a laptop that had slept) brought a second, and Yjs kept one by random id. The current one is now kept. This bug predates the load test.
+2. **An old copy could replace the room's work.** After everyone left, the file was loaded as a new shared text; someone returning with the old one (a laptop that had slept) brought a second, and Yjs kept one by random id. Now theirs replaces the current one only if it is the current text plus their own unsaved typing. This bug predates the load test.
 3. **A returning, unedited copy was shown to the room as current**, although a newer version had been saved. It is now brought up to date.
+
+A review after the merge found that the first versions of fixes 2 and 3 could write a deleted file back, overwrite a newer file the editor can't open, and drop typing in two old-copy cases. All fixed, each with a test.
 
 ## Checking the checker
 
