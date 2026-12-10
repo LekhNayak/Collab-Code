@@ -62,6 +62,17 @@ export async function stopServer(graceS = 30): Promise<{ ms: number; exitCode: n
     return { ms, exitCode: Number(stdout.trim()), logsTail: (logs.stdout + logs.stderr).trim() };
 }
 
+/** CPU time the server container has used so far, in microseconds (its cgroup's own count) */
+export async function cpuUsageUs(): Promise<number | null> {
+    try {
+        const { stdout } = await docker(['exec', CONTAINER, 'cat', '/sys/fs/cgroup/cpu.stat'], 20_000);
+        const match = /usage_usec (\d+)/.exec(stdout);
+        return match ? Number(match[1]) : null;
+    } catch {
+        return null;
+    }
+}
+
 /** Copies the CPU profile out of a stopped container */
 export async function copyProfile(toDir: string): Promise<void> {
     await docker(['cp', `${CONTAINER}:/tmp/prof`, toDir]);

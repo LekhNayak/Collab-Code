@@ -13,6 +13,7 @@ import * as Y from 'yjs';
 import WebSocket from 'ws';
 import { WebsocketProvider } from 'y-websocket';
 import { http } from './api.ts';
+import { stopPresenceEcho } from '../../../client/src/collab/presenceEcho.ts';
 import { makeRng, nowUs, sha1, sleep } from './util.ts';
 import type { Rng } from './util.ts';
 
@@ -163,6 +164,7 @@ export class VUser {
             WebSocketPolyfill: WebSocket as unknown as typeof globalThis.WebSocket,
             disableBc: true, // as the app does
         });
+        if (process.env.LOAD_PRESENCE_ECHO !== '1') stopPresenceEcho(this.provider); // as the app does (=1: the old behaviour)
         this.provider.on('status', ({ status }: { status: string }) => {
             if (status === 'connecting') this.connectingAt = performance.now();
             if (status === 'connected') {

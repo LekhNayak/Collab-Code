@@ -17,7 +17,7 @@ import type { Config } from './config.ts';
 import { http } from './api.ts';
 import { readStoredFile, roomPrefix, seedRoom } from './db.ts';
 import type { Prisma, TestUser } from './db.ts';
-import { readContainerFile } from './docker.ts';
+import { cpuUsageUs, readContainerFile } from './docker.ts';
 import type { Sampler, ServerSummary } from './sampler.ts';
 import { DEFAULT_MODEL, FILE_LINES, fillerLine, VUser } from './vuser.ts';
 import type { Counters, Model, Snapshot, UserSpec } from './vuser.ts';
@@ -106,6 +106,8 @@ export interface StepResult {
         rooms: RoomIntegrity[];
     };
     server: ServerSummary;
+    /** Local container only: CPU time used while people typed, and per keystroke */
+    serverCpu: { seconds: number; msPerKeystroke: number } | null;
     verdict: { ok: boolean; stopRamp: boolean; notes: string[] };
 }
 
@@ -179,6 +181,8 @@ export async function runStep(ctx: RunContext, spec: StepSpec, model: Model = DE
         const connectMs = Math.max(...connectReplies.map(r => r.ms));
         log(`   connected ${connected}/${total} in ${fmt(connectMs / 1000)} s${connectErrors.length ? ` (${connectErrors.length} failed: ${[...new Set(connectErrors)].slice(0, 2).join('; ')})` : ''}`);
 
+        const cpuBefore = ctx.localContainer ? await cpuUsageUs() : null;
+        let cpuAfter: number | null = null;
         if (connected >= total * 0.5) {
             typingStart = Date.now();
             await cluster.request('start');
@@ -211,6 +215,7 @@ export async function runStep(ctx: RunContext, spec: StepSpec, model: Model = DE
             }
             await cluster.request('stop');
             typingEnd = Date.now();
+            cpuAfter = ctx.localContainer ? await cpuUsageUs() : null;
         } else {
             notes.push(`only ${connected} of ${total} users could connect: not typing`);
             typingStart = typingEnd = Date.now();
@@ -327,6 +332,10 @@ export async function runStep(ctx: RunContext, spec: StepSpec, model: Model = DE
         if (!integrity.ok) notes.push(`integrity: ${integrity.roomsChecked - integrity.roomsClean} of ${integrity.roomsChecked} rooms had a problem`);
         if (ctx.abort.reason) stopRamp = true;
 
+        const keys = edits.keystrokes + edits.markers + edits.deletes;
+        const cpuSeconds = cpuBefore !== null && cpuAfter !== null ? (cpuAfter - cpuBefore) / 1e6 : null;
+        const serverCpu = cpuSeconds === null || !keys ? null : { seconds: Math.round(cpuSeconds * 100) / 100, msPerKeystroke: Math.round((cpuSeconds / keys) * 100000) / 100 };
+
         const result: StepResult = {
             label: spec.label, profile: ctx.profile, target: ctx.cfg.label, startedAt,
             spec: { ...spec, event: spec.event?.name, drop: spec.drop }, users: total, rooms: spec.rooms, workers: cluster.size,
@@ -344,6 +353,7 @@ export async function runStep(ctx: RunContext, spec: StepSpec, model: Model = DE
             event: eventResult,
             integrity,
             server,
+            serverCpu,
             verdict: { ok: notes.length === 0, stopRamp, notes },
         };
         printStep(result);
@@ -444,6 +454,7 @@ export function printStep(r: StepResult) {
         `   integrity    ${r.integrity.roomsClean}/${r.integrity.roomsChecked} rooms clean${r.integrity.ok ? '' : '  <-- PROBLEM'}`,
         `   connections  ${r.connections.closes} closes, ${r.connections.refusals} refused, ${r.connections.errors} errors, ${r.connections.reconnects} reconnects, ${r.connections.drops} drops, ${r.connections.rebinds} rebinds`,
         `   server       loop p99 max ${fmt(r.server.loopP99MaxMs ?? NaN)} ms, rss max ${fmt(r.server.rssMaxMb ?? NaN)} MB, health p50 ${fmt(r.server.health.p50)} ms${r.server.dockerCpuMaxPct !== null ? `, container cpu max ${fmt(r.server.dockerCpuMaxPct)}%` : ''}`,
+        ...(r.serverCpu ? [`   cpu          ${r.serverCpu.seconds} s of server CPU while typing, ${r.serverCpu.msPerKeystroke} ms per keystroke`] : []),
         `   generator    loop p99 ${r.generator.loopP99MaxMs} ms${r.generator.saturated ? '  (saturated)' : ''}`,
         `   verdict      ${r.verdict.ok ? 'clean' : r.verdict.notes.join(' | ')}${r.verdict.stopRamp ? '  [STOP RAMP]' : ''}`,
     ];
