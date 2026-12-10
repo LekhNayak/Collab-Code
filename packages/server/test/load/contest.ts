@@ -49,7 +49,8 @@ interface Subscriber {
     user: TestUser;
     ws: WebSocket;
     subscribed: boolean;
-    messages: number[]; // performance.now() of every msg frame
+    messages: number[]; // performance.now() of every contest-wide message
+    progress: Map<string, number>; // submission id -> how many updates arrived for it (the personal topic)
 }
 
 export async function runContest(ctx: RunContext, opts: { participants: number; submitters: number }): Promise<ContestResult> {
@@ -93,7 +94,7 @@ export async function runContest(ctx: RunContext, opts: { participants: number; 
     // Everyone subscribes to the contest's events topic, as an open contest page does
     const subs: Subscriber[] = await pool(people, 20, async user => {
         const ws = new WebSocket(`${cfg.wsUrl}/_/events?mode=events&token=${user.token}`);
-        const sub: Subscriber = { user, ws, subscribed: false, messages: [] };
+        const sub: Subscriber = { user, ws, subscribed: false, messages: [], progress: new Map() };
         ws.on('message', raw => {
             let frame: any;
             try {
@@ -102,11 +103,14 @@ export async function runContest(ctx: RunContext, opts: { participants: number; 
                 return;
             }
             if (frame.op === 'ok' && frame.ref === 1) sub.subscribed = true;
-            if (frame.op === 'msg') sub.messages.push(performance.now());
+            if (frame.op !== 'msg') return;
+            if (frame.topic !== 'user') sub.messages.push(performance.now());
+            else if (frame.data?.type === 'submission') sub.progress.set(frame.data.id, (sub.progress.get(frame.data.id) ?? 0) + 1);
         });
         ws.on('error', () => undefined);
         await new Promise<void>(resolve => {
             ws.once('open', () => {
+                ws.send(JSON.stringify({ op: 'sub', topic: 'user', ref: 2 }));
                 ws.send(JSON.stringify({ op: 'sub', topic: `contest:${contest.id}`, ref: 1 }));
                 resolve();
             });
@@ -134,19 +138,19 @@ export async function runContest(ctx: RunContext, opts: { participants: number; 
     const rejected = outcomes.filter(o => o.r.status !== 201).map(o => ({ status: o.r.status, error: String(o.r.json?.error ?? '') }));
     log(`   ${accepted.length}/${submitters.length} submissions accepted${rejected.length ? ` (${rejected[0].status}: ${rejected[0].error})` : ''}`);
 
-    // Each submitter refetches on a push from the events socket, and every 3 s as a fallback (as the contest page does)
+    // Like the contest page: refetch the submission when the personal topic says it changed, and every 3 s as a fallback
     const done = new Map<string, { ms: number; verdict: string; passed: number; total: number; status: string }>();
     const deadline = t0 + 180_000;
     await Promise.all(
         accepted.map(async ({ user, r }) => {
             const sid = r.json.id as string;
             const sub = subs.find(s => s.user.id === user.id)!;
-            let seen = sub.messages.length;
+            let seen = 0;
             let lastFetch = 0;
             while (performance.now() < deadline && !ctx.abort.reason) {
-                const pushed = sub.messages.length > seen;
-                if (pushed || performance.now() - lastFetch > 3000) {
-                    seen = sub.messages.length;
+                const updates = sub.progress.get(sid) ?? 0;
+                if (updates > seen || performance.now() - lastFetch > 3000) {
+                    seen = updates;
                     lastFetch = performance.now();
                     const got = await http(cfg, user.token, 'GET', `/contests/${contest.id}/submissions/${sid}`);
                     if (got.status === 200 && (got.json.status === 'DONE' || got.json.status === 'ERROR')) {
