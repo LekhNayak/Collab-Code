@@ -244,6 +244,7 @@ Open http://localhost:5173 and register an account. Code runs on Wandbox until y
 | [Code execution](docs/code-execution.md) | Where code runs, the interactive terminal, batch judging, terminal commands |
 | [Runners](docs/runner.md) | Judging and running code on your own machines, the sandbox, the protocol |
 | [Re-architecture](docs/rearchitecture.md) | What the December 2026 re-architecture changed, how it was checked, and what's left |
+| [Load test](docs/load-test.md) | How many people can edit together, how fast an edit arrives, and what a restart does |
 | [API](docs/api.md) | REST endpoints and WebSocket modes |
 | [Testing](docs/testing.md) | The automated suite, a checklist for the UI, measuring performance |
 | [Troubleshooting](docs/troubleshooting.md) | Common errors and fixes |

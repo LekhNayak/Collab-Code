@@ -151,6 +151,7 @@ Why it's heavier:
   - typing into a program, and stopping it
   - contest verdicts (AC, TLE, MLE, CE)
   - reconnecting after a server restart, and refusing a wrong token
+- **Under load:** the load test (`packages/server/test/load`, results in [Load test](load-test.md)): many simulated editors, contest submitters, abrupt disconnects and a server restart, on a Render-sized container and on one CPU.
 - **In the browser:** the collab flows in a headless browser after phase 4, and your click-through after each phase.
 - **Bugs found this way and fixed before release:**
   - Node and Java couldn't start under a data-memory limit
@@ -181,7 +182,6 @@ Why it's heavier:
 |---|---|
 | `GET /workspaces/:id/bootstrap` (access, tree, session and extensions in one request) | Opening a room still makes several requests. Worth doing. |
 | File-tree cache and ETag | The tree is read asynchronously, but from disk on every request. |
-| Load-test script (`test/load`: many typing clients plus contest submitters) | Needed to measure the gains under load rather than estimate them. |
 | `packages/shared` holding the events protocol types | Each side still has its own copy of these types. |
 | Document update log (`DocUpdate` table) | Deliberately gated: build it only if the metrics show saving costs too much CPU or Neon storage. |
 | Contest "Run samples" and SQL in the browser | Deliberately skipped: samples should behave exactly like the judge, and they're one request now. |
