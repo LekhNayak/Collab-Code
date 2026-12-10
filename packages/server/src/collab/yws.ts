@@ -8,6 +8,7 @@
 //  - read-only connections: document updates from a connection with `readOnly` set are dropped, checked on every
 //    message so a role change applies to the open connection (it used to be a monkeypatch on ws.on)
 //  - the final save when the last client leaves is tracked, so a shutdown waits for it instead of cutting it off
+//  - writes to each connection are batched in busy rooms (WSSharedDoc.hold)
 //  - a cap on live documents, so a burst of connections can't exhaust the memory of a small instance
 //  - no LevelDB persistence and no HTTP callbacks (collab/persistence.ts does the saving)
 
@@ -17,10 +18,16 @@ import * as awarenessProtocol from 'y-protocols/awareness';
 import * as encoding from 'lib0/encoding';
 import * as decoding from 'lib0/decoding';
 import type WebSocket from 'ws';
+import type { Socket } from 'net';
 
 const MESSAGE_SYNC = 0;
 const MESSAGE_AWARENESS = 1;
 const PING_MS = 30_000;
+// In a busy room each connection's messages are collected and written together, at most once per window: one socket
+// write per message was the largest share of the server's CPU. Rooms of up to BATCH_ABOVE send at once, since there
+// the wait would cost more latency than it saves.
+const BROADCAST_WINDOW_MS = Number(process.env.BROADCAST_WINDOW_MS ?? 25);
+const BATCH_ABOVE = 10;
 // Beyond this many documents in memory, new ones are refused with 1013 ("try again later"); clients retry
 const MAX_LIVE_DOCS = Number(process.env.MAX_LIVE_DOCS) || 300;
 
@@ -47,6 +54,25 @@ export class WSSharedDoc extends Y.Doc {
     // Each connection and the awareness client ids it controls (removed when it closes)
     readonly conns = new Map<DocConnection, Set<number>>();
     readonly awareness: awarenessProtocol.Awareness;
+    private readonly held = new Set<Socket>();
+    private releaseTimer: NodeJS.Timeout | null = null;
+    private releasedAt = 0;
+
+    /** Holds back this connection's writes until the next release */
+    hold(conn: DocConnection) {
+        const socket: Socket | undefined = (conn as any)._socket;
+        if (BROADCAST_WINDOW_MS <= 0 || this.conns.size <= BATCH_ABOVE || !socket || this.held.has(socket)) return;
+        socket.cork();
+        this.held.add(socket);
+        this.releaseTimer ??= setTimeout(() => this.release(), Math.max(0, this.releasedAt + BROADCAST_WINDOW_MS - Date.now()));
+    }
+
+    private release() {
+        this.releaseTimer = null;
+        this.releasedAt = Date.now();
+        this.held.forEach(socket => socket.uncork());
+        this.held.clear();
+    }
 
     constructor(name: string) {
         super({ gc: true });
@@ -143,6 +169,7 @@ function send(doc: WSSharedDoc, conn: DocConnection, message: Uint8Array) {
         return;
     }
     try {
+        doc.hold(conn);
         conn.send(message, err => {
             if (err) closeConn(doc, conn);
         });

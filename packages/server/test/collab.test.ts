@@ -36,6 +36,8 @@ import { setupWebSocket } from '../src/socket/index';
 import { docNameFor, flushAll } from '../src/collab/persistence';
 import { docs, freezeAllDocuments, pendingFinalSaves } from '../src/collab/yws';
 import * as awarenessProtocol from 'y-protocols/awareness';
+import { WebsocketProvider } from 'y-websocket';
+import { stopPresenceEcho } from '../../client/src/collab/presenceEcho';
 import { gitService } from '../src/services/GitService';
 import { approveRequest, createRoom, joinRoom } from '../src/collab/rooms';
 import { cyrb53 } from '../src/collab/text';
@@ -135,6 +137,38 @@ describe('the Yjs server', () => {
         expect(a.updates()).toBe(aBefore);
         await a.close();
         await b.close();
+    });
+
+    it('writes each message at once in a small room, and bursts together in a busy one', async () => {
+        const room = roomId();
+        const a = await yClient(room);
+        const b = await yClient(room);
+        const [, bOnServer] = [...docs.get(docNameFor(room))!.conns.keys()];
+        const socket = (bOnServer as any)._socket;
+        let writes = 0;
+        for (const method of ['_write', '_writev']) {
+            const original = socket[method].bind(socket);
+            socket[method] = (...args: unknown[]) => {
+                writes++;
+                return original(...args);
+            };
+        }
+        const text = a.doc.getText('scratch');
+        const burst = async () => {
+            await sleep(150);
+            writes = 0;
+            const length = b.doc.getText('scratch').length + 20;
+            for (let i = 0; i < 20; i++) text.insert(0, 'x');
+            await waitFor(() => b.doc.getText('scratch').length === length);
+            return writes;
+        };
+
+        expect(await burst()).toBeGreaterThanOrEqual(20); // two people: nothing is held back
+
+        const others = [];
+        for (let i = 0; i < 9; i++) others.push(await yClient(room)); // eleven people now
+        expect(await burst()).toBeLessThanOrEqual(4);
+        for (const client of [a, b, ...others]) await client.close();
     });
 
     it('drops edits from people with read access', async () => {
@@ -343,6 +377,41 @@ const cursorMessage = (doc: Y.Doc) => {
     awareness.destroy();
     return encoding.toUint8Array(encoder);
 };
+
+describe("the app's presence (cursors)", () => {
+    it("doesn't send other people's cursors back to the server", async () => {
+        const room = roomId();
+        const sent = { a: 0, b: 0 }; // awareness messages each browser sends
+        const connect = (who: 'a' | 'b') => {
+            class Counting extends WebSocket {
+                send(data: any, ...rest: any[]) {
+                    if (data[0] === 1) sent[who]++;
+                    return (super.send as any)(data, ...rest);
+                }
+            }
+            const provider = new WebsocketProvider(base, room, new Y.Doc(), { params: { token }, WebSocketPolyfill: Counting as any, disableBc: true });
+            stopPresenceEcho(provider);
+            return provider;
+        };
+        const a = connect('a');
+        const b = connect('b');
+        a.awareness.setLocalStateField('user', { name: 'a' });
+        await waitFor(() => a.synced && b.synced && b.awareness.getStates().size === 2);
+        await sleep(300);
+        const before = sent.b;
+
+        for (let i = 0; i < 5; i++) {
+            a.awareness.setLocalStateField('selection', { at: i });
+            await sleep(30);
+        }
+        await waitFor(() => (b.awareness.getStates().get(a.doc.clientID) as any)?.selection?.at === 4);
+        await sleep(200);
+        expect(sent.b - before).toBe(0);
+
+        a.destroy();
+        b.destroy();
+    });
+});
 
 // Keep last: it leaves the document server shutting down
 describe('shutting down', () => {

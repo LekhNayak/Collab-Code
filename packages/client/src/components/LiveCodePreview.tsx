@@ -5,6 +5,7 @@ import * as Y from 'yjs';
 import { WebsocketProvider } from 'y-websocket';
 import { MonacoBinding } from '../collab/monacoBinding';
 import { stopOnRefusal } from '../collab/useCollabWorkspace';
+import { stopPresenceEcho } from '../collab/presenceEcho';
 import { getLanguageFromFilename } from '../editorLanguages';
 import { editorAriaLabel, monacoThemeFor } from '../monacoSetup';
 import { useTheme } from '../contexts/theme';
@@ -39,6 +40,7 @@ export default function LiveCodePreview({ roomName, params, followUserId, onConn
             disableBc: true,
         });
         stopOnRefusal(provider);
+        stopPresenceEcho(provider);
         provider.on('status', (event: { status: string }) => {
             callbacks.current.onConnectedChange?.(event.status === 'connected');
         });
