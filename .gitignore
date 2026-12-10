@@ -4,3 +4,7 @@
 postgres_data/
 .env
 /brag-output
+
+# Load test: production credentials and raw run output must never be committed
+packages/server/test/load/.env.prod
+packages/server/test/load/results/
