@@ -172,6 +172,26 @@ function replaceText(doc: Y.Doc, p: string, text: string, meta: SavedMeta): void
     }, DISK_ORIGIN);
 }
 
+// Only the server creates a file's shared text, so a client replacing one that is already there has brought back a
+// copy from an earlier life of the document (it was away while everyone left, and the file was loaded afresh since).
+// Yjs keeps one of the two by random id; what the room has been working in, and saving, wins.
+function keepCurrentCopy(doc: Y.Doc, state: DocState, p: string): void {
+    let onDisk: ReturnType<typeof readDisk> = null;
+    try {
+        onDisk = readDisk(gitService.resolveFilePath(state.ws, p));
+    } catch {
+        return;
+    }
+    if (!onDisk) return;
+    const { text, meta } = onDisk;
+    console.warn(`[Collab] ${state.ws}${p}: an old copy came back; keeping the current one`);
+    state.dirty.delete(p);
+    doc.transact(() => {
+        filesOf(doc).set(p, new Y.Text(text));
+        savedOf(doc).set(p, meta);
+    }, DISK_ORIGIN);
+}
+
 function scheduleFlush(doc: Y.Doc, state: DocState): void {
     if (state.closed) return;
     const now = Date.now();
@@ -351,7 +371,8 @@ export function initCollabPersistence(): void {
                         if (event.target === files) {
                             // Entries re-added by a client reconnecting with state from an earlier doc
                             event.changes.keys.forEach((change, key) => {
-                                if (change.action !== 'delete') state.dirty.add(key);
+                                if (change.action === 'add') state.dirty.add(key);
+                                else if (change.action === 'update') keepCurrentCopy(doc, state, key);
                             });
                         } else if (typeof event.path[0] === 'string') {
                             state.dirty.add(event.path[0]);

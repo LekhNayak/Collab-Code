@@ -341,6 +341,33 @@ describe('after a restart', () => {
         await back.close();
     });
 
+    // Which of two copies Yjs keeps depends on the random id of the server document that created each, so both orders
+    for (const [order, oldId, newId] of [['lower', 5, 4_000_000_000], ['higher', 4_000_000_000, 5]] as const) {
+        it(`keeps the room's work when someone returns with a copy from before the file was reloaded (${order} id)`, async () => {
+            const room = roomId();
+            const alice = await yClient(room);
+            docs.get(docNameFor(room))!.clientID = oldId;
+            await openFile(room, alice, '/fork.txt', 'start\n');
+            alice.ws.terminate(); // asleep, and the room empties
+            await serverForgets(room);
+
+            const bob = await yClient(room);
+            docs.get(docNameFor(room))!.clientID = newId;
+            await request(app).post(`/git/open/${room}/fork.txt`).set(auth(token)).expect(200); // loaded afresh
+            const bobText = await waitFor(() => bob.files.get('/fork.txt'));
+            bobText.insert(bobText.length, 'from bob\n');
+            await waitFor(async () => (await dbContent(room, '/fork.txt')) === 'start\nfrom bob\n', 8000);
+
+            const back = await yClient(room, token, alice.doc);
+            await sleep(2500);
+            expect(bob.files.get('/fork.txt')!.toString()).toBe('start\nfrom bob\n');
+            expect(alice.doc.getMap<Y.Text>('files').get('/fork.txt')!.toString()).toBe('start\nfrom bob\n');
+            expect(await dbContent(room, '/fork.txt')).toBe('start\nfrom bob\n');
+            await back.close();
+            await bob.close();
+        });
+    }
+
     it('waits for the others to reconnect before treating a copy as old', async () => {
         const room = roomId();
         const a = await yClient(room);
