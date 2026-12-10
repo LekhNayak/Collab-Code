@@ -31,9 +31,15 @@ Every workspace has **one Yjs document on the server**, named `ws-<workspaceId>`
 
 The document server (`collab/yws.ts`, a trimmed copy of y-websocket's server) sends each edit to everyone in the document except the person who made it, who already has it. Cursors and presence still go to everyone.
 
-**Failures:** if the database is unreachable, the file stays marked unsaved and the save is retried with backoff. If a file changed on disk since the document last saved it, the disk wins. The server remembers the size and modification time of what it last wrote, so it only reads a file back when something else may have changed it.
+**Traffic.** In a room of more than 10, each connection's messages are written together, at most every 25 ms (`BROADCAST_WINDOW_MS`; `0` turns it off). Smaller rooms send at once. The browser sends only its own cursor changes (`collab/presenceEcho.ts`): left alone, y-websocket sends back every one it receives.
 
-**Shutdown:** on `SIGTERM` every open document stops accepting edits (clients keep what they type and send it to the next instance when they reconnect), then everything is saved: open documents, documents whose last person just left, and every queued database write.
+**Failures:** if the database is unreachable, the file stays marked unsaved and the save is retried with backoff. If a file was changed outside the editor (a git pull, an upload) since the document last saved it, the disk wins. The server remembers the size and modification time of what it last wrote, so it only reads a file back when something else may have changed it.
+
+**After a restart** the disk can also hold a save that nobody was told about. Each autosave records whose edits it contains (`File.stateVector`), so the server can tell that from an outside change: a reconnecting document that has all of those edits wins. If some are missing, it waits up to 20 s (`RECONNECT_GRACE_MS`) for the people who made them, then takes the saved version.
+
+**Old copies.** When everyone has left, the server forgets the document. If someone returns later with their old copy, after the file was loaded afresh for others, the current one is kept.
+
+**Shutdown:** on `SIGTERM` every document connection is paused and new ones are refused (code 1012), so a backlog of typing and cursors can't hold up the saves. Clients keep what they type and send it to the next instance when they reconnect. Then everything is saved: open documents, documents whose last person just left, and every queued database write.
 
 **Line endings:** the shared text always uses `\n`. The server remembers each file's line ending and BOM and restores them when writing, so Windows and Unix files keep their format.
 

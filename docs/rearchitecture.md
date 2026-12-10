@@ -166,6 +166,8 @@ Why it's heavier:
 ### To do on your side
 
 - [ ] **Switch on the keep-warm ping.** Have UptimeRobot or cron-job.org request `https://<your-api>/healthz` every 10 minutes. It's safe now that the idle judge makes no queries, so Neon can still suspend. See [Deployment](deployment.md).
+- [ ] **Move the server nearer to its users.** A health check from one client took about 260 ms although its nearest Cloudflare point answered in 33 ms, so the origin was far from it (`render.yaml` sets no region, and Render's default is Oregon). A free service in a region near the users would cut most of that from every edit. Render can't move a service: create a new one there, with the database in the same region.
+- [ ] **Deploy migration `3_file_state_vector` before the new server** (the GitHub Action does). Without the column, saving fails.
 - [ ] **Start a runner** to judge contests on your own machine and get the interactive terminal in production:
   1. run `runner token`
   2. put the hash in `RUNNER_TOKENS` on Render
@@ -182,6 +184,7 @@ Why it's heavier:
 |---|---|
 | `GET /workspaces/:id/bootstrap` (access, tree, session and extensions in one request) | Opening a room still makes several requests. Worth doing. |
 | File-tree cache and ETag | The tree is read asynchronously, but from disk on every request. |
+| Smoother restarts with ~30 people in one file | Nothing is lost, but a 0.1-CPU server lags for a while as everyone reconnects ([Load test](load-test.md#after-the-changes)). |
 | `packages/shared` holding the events protocol types | Each side still has its own copy of these types. |
 | Document update log (`DocUpdate` table) | Deliberately gated: build it only if the metrics show saving costs too much CPU or Neon storage. |
 | Contest "Run samples" and SQL in the browser | Deliberately skipped: samples should behave exactly like the judge, and they're one request now. |

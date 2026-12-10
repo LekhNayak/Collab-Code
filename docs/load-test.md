@@ -7,6 +7,7 @@ How many people can edit together, how long an edit takes to reach the others, a
 **Status.** Measured so far: a local server, and the production image in a container limited like Render's free plan (0.1 CPU, 512 MB) and with one CPU, all on one laptop with no internet in the path. **The deployed server has not been measured yet.** Its section at the end is empty until it has been run.
 
 - [Headline results](#headline-results)
+- [After the changes](#after-the-changes)
 - [How to read the numbers](#how-to-read-the-numbers)
 - [Setup](#setup)
 - [Results on the Render-sized server (0.1 CPU)](#results-on-the-render-sized-server-01-cpu)
@@ -21,6 +22,8 @@ How many people can edit together, how long an edit takes to reach the others, a
 
 ## Headline results
 
+These are the first measurements, **before** the changes; [what changed after](#after-the-changes) follows.
+
 | Question | Render-sized server (0.1 CPU, 512 MB) | One CPU |
 |---|---|---|
 | How many people in one file before it falls over? | Fine at 5, lagging at 10 (p95 170 to 520 ms across runs), **collapses at 20** (p50 8 s, health check stops answering) | **Fine at 30** (p95 69 ms), degraded at 50, **collapses at 75** |
@@ -30,6 +33,34 @@ How many people can edit together, how long an edit takes to reach the others, a
 | Server restart with people typing | Clean up to 15 typists. **At 20, edits are lost** (see [Bugs found](#bugs-found)) | not run |
 
 Under 100 ms holds on a one-CPU server up to about 30 editors in one file, and for 100 people spread over rooms of five. It does not hold on a Render-sized server beyond a handful of people. These are all local, no-internet numbers.
+
+## After the changes
+
+The same day, the bugs below were fixed and three things made cheaper:
+
+- **Cursors are no longer echoed.** The browser's y-websocket sent every cursor update it received back to the server, so each move in a room of N people arrived N times (`client/src/collab/presenceEcho.ts`).
+- **Writes are batched in rooms of more than 10**, at most every 25 ms per connection. Smaller rooms send at once, because there the wait costs more than it saves.
+- **Tokens are checked with a prebuilt key** (86 µs down to 15 µs), and the image carries a V8 compile cache (about 1 s less boot at 0.1 CPU).
+
+Server CPU per keystroke with 20 people in a file went from 4.3 ms to 1.8 ms.
+
+| Render-sized server (0.1 CPU) | Before | After |
+|---|---|---|
+| One file, 10 editors | p95 170 to 520 ms | p95 10 ms |
+| One file, 20 editors | collapsed (p50 8 s) | p95 30 to 86 ms (two runs) |
+| One file, 30 editors | out of reach | p95 62 to 89 ms, p99 460 to 690 ms (two runs) |
+| One file, 40 editors | out of reach | p95 1.1 s: the new limit |
+| Rooms of five | stopped at 10 people (p95 501 ms) | 30 people: p95 28 ms once warm, 177 ms including the join |
+| Restart with 20 typing | about half the typing lost | nothing lost; old server exits in 0.4 s |
+| Restart with 30 typing | not run | nothing lost; **slow afterwards** (p95 37 s for the rest of the run) |
+
+| One CPU, one file | Before | After |
+|---|---|---|
+| 30 editors | p95 69 ms | p95 55 ms |
+| 50 editors | p95 312 ms | p95 193 ms (load generator saturated) |
+| 75 editors | collapsed | p95 231 ms (load generator saturated; the server used a third of its CPU) |
+
+No marker was lost in any of these runs. Each row is one run unless it says two, and a 0.1-CPU server varies a lot from run to run. The sections below, from [Results on the Render-sized server](#results-on-the-render-sized-server-01-cpu) to the 300-document cap and contest, are the **before** measurements.
 
 ## How to read the numbers
 
@@ -131,21 +162,11 @@ Not measured yet. To run it: copy `packages/server/test/load/.env.prod.example` 
 
 ## Bugs found
 
-### Edits are lost when the server restarts under load
+All three are fixed, each with a test in `packages/server/test/collab.test.ts` that failed first.
 
-**Where:** `packages/server/src/index.ts` (shutdown) and `packages/server/src/collab/persistence.ts:204-217` (the "disk wins" rule). Not fixed; reported only.
-
-**Repro:** `docker build -t colab-server .`, then `npm run load -- restart --container render-free --users 20` from `packages/server`. It failed in 3 of 3 runs. At 15 people or fewer it passes.
-
-**What was observed:**
-
-1. With 20 people typing into a 0.1-CPU container, `docker stop` sent SIGTERM and the process did not exit within the 30-second grace period, so Docker killed it (exit 137). The server's own limit is 20 s (`SHUTDOWN_TIMEOUT_MS` in `index.ts`), so the process was not getting through its shutdown work in time. The old container's log ends at `[Shutdown] SIGTERM received, saving open documents...`.
-2. The next container logged `[Collab] <room>/main.py changed on disk; replacing stale editor content`.
-3. Afterwards every client held the same text, but a large part of what had been typed since the last save was gone from it, and from Postgres: 106 to 148 of about 250 markers.
-
-**Likely cause (not confirmed):** the new process restores the file from Postgres and sees that it differs from the saved-hash the reconnecting clients carry, which the code reads as "someone edited the file on disk", so the restored copy wins over the clients' newer text. When the old server is killed mid-shutdown, the hash the clients hold lags what reached Postgres, which would produce exactly this. A fix probably belongs in making that comparison unable to trigger after a restart, or in finishing the shutdown inside the grace period; both are changes to the server, which this test deliberately does not make.
-
-**How much it matters:** on this machine the trigger was 20 simultaneous typists on a 0.1-CPU server during a restart. Render's free plan has the same CPU share; whether production's shutdown takes as long depends on its disk and Neon latency, which this run did not include.
+1. **Edits lost when the server restarted under load.** The old server stored a save no client heard about; the new one took it for an outside change and overwrote the clients' newer text. With 20 typists it lost about half the file in every run. Autosaves now record whose edits they contain (`File.stateVector`, migration `3_file_state_vector`), and shutdown stops reading from sockets so the last saves aren't starved.
+2. **An old copy could replace the room's work.** After everyone left, the file was loaded as a new shared text; someone returning with the old one (a laptop that had slept) brought a second, and Yjs kept one by random id. The current one is now kept. This bug predates the load test.
+3. **A returning, unedited copy was shown to the room as current**, although a newer version had been saved. It is now brought up to date.
 
 ## Checking the checker
 
@@ -156,14 +177,12 @@ Not measured yet. To run it: copy `packages/server/test/load/.env.prod.example` 
 
 ## What the numbers support
 
-Supported by these runs, as local no-internet figures:
+After the changes, as local no-internet figures:
 
-- Up to 30 people editing one file with p95 under 70 ms and p99 under 90 ms on a one-CPU server, and 100 people over rooms of five with p95 under 40 ms.
-- No edit lost in any run that did not restart the server, across ramps up to the point each server collapsed, and across abrupt disconnects with offline typing.
-- Graceful behaviour at the 300-document cap, and correct judging plus instant push for 30 simultaneous contest submissions.
+- On a server limited like Render's free plan: up to 30 people editing one file with p95 under 90 ms (p99 several hundred ms).
+- No edit lost in any run, including server restarts with 20 and 30 people typing.
 
 Not supported:
 
-- "30+ concurrent users" and "under 100 ms" on the Render free plan: a Render-sized server fell over at 20 in one file and was already slow at 10.
-- Anything about the deployed server's latency until it has been run.
-- "Zero data loss" without qualification: it does not hold across a restart under load (above).
+- Anything about the deployed server: it has not been measured, and the internet path to it adds far more than the server does.
+- A smooth restart with 30 people typing in one file.
