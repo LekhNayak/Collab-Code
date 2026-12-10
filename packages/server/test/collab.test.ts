@@ -368,6 +368,90 @@ describe('after a restart', () => {
         });
     }
 
+    // Someone opens a file (made by a server document with a chosen id), goes offline, and the room empties
+    async function leaves(room: string, name: string, id: number) {
+        const client = await yClient(room);
+        docs.get(docNameFor(room))!.clientID = id;
+        const text = await openFile(room, client, name, 'start\n');
+        client.ws.terminate();
+        await serverForgets(room);
+        return { client, text };
+    }
+    // Someone new then opens the same file, which loads it afresh
+    async function arrives(room: string, name: string, id: number) {
+        const client = await yClient(room);
+        docs.get(docNameFor(room))!.clientID = id;
+        await request(app).post(`/git/open/${room}${name}`).set(auth(token)).expect(200);
+        return { client, text: await waitFor(() => client.files.get(name)) };
+    }
+    const textOf = (client: { doc: Y.Doc }, name: string) => client.doc.getMap<Y.Text>('files').get(name)?.toString();
+
+    it('leaves a deleted file deleted when an untouched old copy returns', async () => {
+        const room = roomId();
+        const alice = await leaves(room, '/gone.txt', 5);
+        await request(app).delete(`/git/file/${room}/gone.txt`).set(auth(token)).expect(200);
+        const back = await yClient(room, token, alice.client.doc);
+        await sleep(2000);
+        expect(fs.existsSync(gitService.resolveFilePath(room, 'gone.txt'))).toBe(false);
+        expect(await dbContent(room, '/gone.txt')).toBeNull();
+        await back.close();
+    });
+
+    it("leaves alone a newer file the editor can't open when an untouched old copy returns", async () => {
+        const room = roomId();
+        const alice = await leaves(room, '/big.txt', 5);
+        const big = 'x'.repeat(2_100_000);
+        await request(app).put(`/git/file/${room}/big.txt`).set(auth(token)).send({ content: big }).expect(200);
+        const back = await yClient(room, token, alice.client.doc);
+        await sleep(2000);
+        expect(fs.statSync(gitService.resolveFilePath(room, 'big.txt')).size).toBe(big.length);
+        await back.close();
+    });
+
+    for (const [order, oldId, newId] of [['lower', 5, 4_000_000_000], ['higher', 4_000_000_000, 5]] as const) {
+        it(`keeps what was typed while the server was down, though someone opened the file first (${order} id)`, async () => {
+            const room = roomId();
+            const alice = await leaves(room, '/down.txt', oldId);
+            alice.text.insert(alice.text.length, 'typed while down\n');
+            const carol = await arrives(room, '/down.txt', newId);
+            const back = await yClient(room, token, alice.client.doc);
+            await waitFor(async () => (await dbContent(room, '/down.txt')) === 'start\ntyped while down\n', 8000);
+            expect(textOf(carol.client, '/down.txt')).toBe('start\ntyped while down\n');
+            expect(textOf(back, '/down.txt')).toBe('start\ntyped while down\n');
+            await back.close();
+            await carol.client.close();
+        });
+
+        it(`keeps the room's not-yet-saved typing when an old copy returns (${order} id)`, async () => {
+            const room = roomId();
+            const alice = await leaves(room, '/unsaved.txt', oldId);
+            const bob = await arrives(room, '/unsaved.txt', newId);
+            bob.text.insert(bob.text.length, 'just typed\n');
+            await sleep(100); // before the autosave
+            const back = await yClient(room, token, alice.client.doc);
+            await waitFor(async () => (await dbContent(room, '/unsaved.txt')) === 'start\njust typed\n', 8000);
+            expect(textOf(bob.client, '/unsaved.txt')).toBe('start\njust typed\n');
+            expect(textOf(back, '/unsaved.txt')).toBe('start\njust typed\n');
+            await back.close();
+            await bob.client.close();
+        });
+
+        it(`doesn't let edits to an earlier version replace a newer one nobody has typed in yet (${order} id)`, async () => {
+            const room = roomId();
+            const alice = await leaves(room, '/older.txt', oldId);
+            alice.text.insert(alice.text.length, 'from alice\n');
+            await request(app).put(`/git/file/${room}/older.txt`).set(auth(token)).send({ content: 'newer\n' }).expect(200);
+            const carol = await arrives(room, '/older.txt', newId);
+            const back = await yClient(room, token, alice.client.doc);
+            await sleep(2000);
+            expect(textOf(carol.client, '/older.txt')).toBe('newer\n');
+            expect(textOf(back, '/older.txt')).toBe('newer\n');
+            expect(await dbContent(room, '/older.txt')).toBe('newer\n');
+            await back.close();
+            await carol.client.close();
+        });
+    }
+
     it('waits for the others to reconnect before treating a copy as old', async () => {
         const room = roomId();
         const a = await yClient(room);

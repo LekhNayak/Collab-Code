@@ -172,24 +172,41 @@ function replaceText(doc: Y.Doc, p: string, text: string, meta: SavedMeta): void
     }, DISK_ORIGIN);
 }
 
-// Only the server creates a file's shared text, so a client replacing one that is already there has brought back a
-// copy from an earlier life of the document (it was away while everyone left, and the file was loaded afresh since).
-// Yjs keeps one of the two by random id; what the room has been working in, and saving, wins.
-function keepCurrentCopy(doc: Y.Doc, state: DocState, p: string): void {
-    let onDisk: ReturnType<typeof readDisk> = null;
-    try {
-        onDisk = readDisk(gitService.resolveFilePath(state.ws, p));
-    } catch {
-        return;
+const typeId = (text: Y.Text) => Y.createRelativePositionFromTypeIndex(text, 0).type!;
+
+// A client's state, sent as it connects, can bring its own copy of a file this document already has: it was away
+// while everyone left, and the file was loaded afresh since. Yjs would keep one of the two by random id. Theirs
+// stands only if it is the current text plus their own unsaved typing; otherwise the current one does.
+function applyClientState(doc: Y.Doc, update: Uint8Array, origin: unknown): void {
+    const state = states.get(doc);
+    const files = filesOf(doc);
+    const rivals: Array<{ p: string; text: string; meta?: SavedMeta }> = [];
+    if (state && files.size > 0) {
+        const theirs = new Y.Doc();
+        Y.applyUpdate(theirs, update);
+        const complete = !theirs.store.pendingStructs;
+        filesOf(theirs).forEach((other, p) => {
+            const mine = files.get(p);
+            if (!mine || Y.compareIDs(typeId(mine), typeId(other))) return;
+            const current = mine.toString();
+            const builtOnCurrent = complete && savedOf(theirs).get(p)?.h === cyrb53(current);
+            rivals.push({ p, text: builtOnCurrent ? other.toString() : current, meta: savedOf(doc).get(p) });
+        });
+        theirs.destroy();
     }
-    if (!onDisk) return;
-    const { text, meta } = onDisk;
-    console.warn(`[Collab] ${state.ws}${p}: an old copy came back; keeping the current one`);
-    state.dirty.delete(p);
-    doc.transact(() => {
-        filesOf(doc).set(p, new Y.Text(text));
-        savedOf(doc).set(p, meta);
-    }, DISK_ORIGIN);
+
+    Y.applyUpdate(doc, update, origin);
+    if (!state || rivals.length === 0) return;
+
+    for (const { p, text, meta } of rivals) {
+        doc.transact(() => {
+            files.set(p, new Y.Text(text)); // made after both, so it is the one everyone keeps
+            if (meta) savedOf(doc).set(p, meta);
+        }, DISK_ORIGIN);
+        if (meta?.h === cyrb53(text)) state.dirty.delete(p);
+        else state.dirty.add(p);
+    }
+    scheduleFlush(doc, state);
 }
 
 function scheduleFlush(doc: Y.Doc, state: DocState): void {
@@ -263,8 +280,9 @@ async function writeDirtyToDisk(doc: Y.Doc): Promise<DiskResult> {
         const onDisk = unchanged ? null : readDisk(abs);
         const diskHash = unchanged ? last!.h : onDisk?.meta.h;
 
-        // Nothing to save: the disk has what the editor last saved
-        if (!last && meta?.h === h && diskHash === h) continue;
+        // An untouched copy has nothing to save when the disk has the same, or when there's no file to compare it with
+        // (deleted since, or replaced by one the editor can't open)
+        if (!last && meta?.h === h && (!onDisk || diskHash === h)) continue;
 
         if (meta && onDisk && diskHash !== meta.h && diskHash !== h && diskHash !== last?.h) {
             const winner = await whichWins(doc, state, p, abs);
@@ -278,7 +296,7 @@ async function writeDirtyToDisk(doc: Y.Doc): Promise<DiskResult> {
                 state.written.delete(p);
                 continue;
             }
-        } else if (!last && meta?.h === h && onDisk && diskHash !== h) {
+        } else if (!last && meta?.h === h && onDisk) {
             // An unedited copy that no longer matches the disk: someone saved something newer while it was away
             const winner = await whichWins(doc, state, p, abs);
             if (winner === 'wait') {
@@ -355,6 +373,7 @@ async function flushDoc(doc: Y.Doc): Promise<boolean> {
 
 export function initCollabPersistence(): void {
     setPersistence({
+        applyClientState,
 
         // Called synchronously by yws.ts when a doc is created; must not throw
         bindState: (docName: string, doc: Y.Doc) => {
@@ -371,8 +390,7 @@ export function initCollabPersistence(): void {
                         if (event.target === files) {
                             // Entries re-added by a client reconnecting with state from an earlier doc
                             event.changes.keys.forEach((change, key) => {
-                                if (change.action === 'add') state.dirty.add(key);
-                                else if (change.action === 'update') keepCurrentCopy(doc, state, key);
+                                if (change.action !== 'delete') state.dirty.add(key);
                             });
                         } else if (typeof event.path[0] === 'string') {
                             state.dirty.add(event.path[0]);
