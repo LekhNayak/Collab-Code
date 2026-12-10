@@ -11,7 +11,10 @@ import * as decoding from 'lib0/decoding';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 // Database writes of files can be held back by a test, to look at what happens while one is in flight
-const gate = vi.hoisted(() => ({ hold: false, waiting: [] as Array<() => void> }));
+const gate = vi.hoisted(() => {
+    process.env.RECONNECT_GRACE_MS = '3000'; // how long a restarted server waits for people to come back (20 s live)
+    return { hold: false, waiting: [] as Array<() => void> };
+});
 vi.mock('../src/services/WorkspaceStore', async importOriginal => {
     const original: any = await importOriginal();
     return {
@@ -30,7 +33,9 @@ const release = () => {
 import { app } from '../src/app';
 import prisma from '../src/db';
 import { setupWebSocket } from '../src/socket/index';
-import { flushAll } from '../src/collab/persistence';
+import { docNameFor, flushAll } from '../src/collab/persistence';
+import { docs, freezeAllDocuments, pendingFinalSaves } from '../src/collab/yws';
+import * as awarenessProtocol from 'y-protocols/awareness';
 import { gitService } from '../src/services/GitService';
 import { approveRequest, createRoom, joinRoom } from '../src/collab/rooms';
 import { cyrb53 } from '../src/collab/text';
@@ -57,8 +62,7 @@ afterAll(async () => {
 const roomId = () => `CR-${crypto.randomBytes(4).toString('hex')}`;
 
 // A minimal y-websocket client: syncs a Y.Doc and counts the document updates the server sends it
-async function yClient(room: string, userToken = token) {
-    const doc = new Y.Doc();
+async function yClient(room: string, userToken = token, doc = new Y.Doc()) {
     const ws = new WebSocket(`${base}/${room}?token=${userToken}`);
     ws.binaryType = 'arraybuffer';
     let synced = false;
@@ -235,3 +239,139 @@ describe('autosave', () => {
         expect(await dbContent(room, '/last.txt')).toBe('ab');
     });
 });
+
+// What a restart looks like to a client: its connection is cut, the server's document is gone, and the same
+// client document connects again to a server that knows only what is on disk and in the database
+async function serverForgets(room: string) {
+    await waitFor(() => !docs.has(docNameFor(room)), 8000);
+    await pendingFinalSaves();
+}
+
+describe('after a restart', () => {
+    it('keeps what was typed when a save landed that the client never heard about', async () => {
+        const room = roomId();
+        const a = await yClient(room);
+        const text = await openFile(room, a, '/crash.txt', 'start\n');
+
+        gate.hold = true;
+        text.insert(text.length, 'typed before\n');
+        await waitFor(() => gate.waiting.length > 0, 8000);
+        a.ws.terminate(); // cut off before the save is confirmed
+        release();
+        await waitFor(async () => (await dbContent(room, '/crash.txt')) === 'start\ntyped before\n', 8000);
+        await serverForgets(room);
+
+        text.insert(text.length, 'typed while offline\n');
+        const again = await yClient(room, token, a.doc);
+        await waitFor(async () => (await dbContent(room, '/crash.txt')) === 'start\ntyped before\ntyped while offline\n', 12_000);
+        expect(text.toString()).toBe('start\ntyped before\ntyped while offline\n');
+        await again.close();
+    });
+
+    it("doesn't let someone returning with an old copy overwrite what others saved meanwhile", async () => {
+        const room = roomId();
+        const alice = await yClient(room);
+        const aliceText = await openFile(room, alice, '/stale.txt', 'start\n');
+        const bob = await yClient(room);
+        const bobText = await waitFor(() => bob.files.get('/stale.txt'));
+        alice.ws.terminate(); // her laptop goes to sleep
+
+        bobText.insert(bobText.length, 'from bob\n');
+        await waitFor(async () => (await dbContent(room, '/stale.txt')) === 'start\nfrom bob\n', 8000);
+        await bob.close();
+        await serverForgets(room);
+
+        aliceText.insert(aliceText.length, 'from alice\n');
+        const back = await yClient(room, token, alice.doc);
+        await waitFor(() => aliceText.toString() === 'start\nfrom bob\n', 15_000);
+        expect(await dbContent(room, '/stale.txt')).toBe('start\nfrom bob\n');
+        await back.close();
+    });
+
+    it('brings someone returning with an old, unedited copy up to the newer saved version', async () => {
+        const room = roomId();
+        const alice = await yClient(room);
+        const aliceText = await openFile(room, alice, '/asleep.txt', 'start\n');
+        const bob = await yClient(room);
+        const bobText = await waitFor(() => bob.files.get('/asleep.txt'));
+        alice.ws.terminate();
+
+        bobText.insert(bobText.length, 'from bob\n');
+        await waitFor(async () => (await dbContent(room, '/asleep.txt')) === 'start\nfrom bob\n', 8000);
+        await bob.close();
+        await serverForgets(room);
+
+        const back = await yClient(room, token, alice.doc); // she typed nothing while away
+        await waitFor(() => aliceText.toString() === 'start\nfrom bob\n', 15_000);
+        expect(await dbContent(room, '/asleep.txt')).toBe('start\nfrom bob\n');
+        await back.close();
+    });
+
+    it('waits for the others to reconnect before treating a copy as old', async () => {
+        const room = roomId();
+        const a = await yClient(room);
+        const aText = await openFile(room, a, '/both.txt', 'start\n');
+        const b = await yClient(room);
+        const bText = await waitFor(() => b.files.get('/both.txt'));
+        a.ws.terminate();
+
+        gate.hold = true;
+        bText.insert(bText.length, 'from b\n'); // a never receives this line
+        await waitFor(() => gate.waiting.length > 0, 8000);
+        b.ws.terminate();
+        release();
+        await waitFor(async () => (await dbContent(room, '/both.txt')) === 'start\nfrom b\n', 8000);
+        await serverForgets(room);
+
+        aText.insert(0, 'from a\n');
+        const a2 = await yClient(room, token, a.doc);
+        await sleep(1300); // an autosave runs while only a is back
+        const b2 = await yClient(room, token, b.doc);
+        await waitFor(async () => (await dbContent(room, '/both.txt')) === 'from a\nstart\nfrom b\n', 12_000);
+        expect(aText.toString()).toBe('from a\nstart\nfrom b\n');
+        await a2.close();
+        await b2.close();
+    });
+});
+
+const cursorMessage = (doc: Y.Doc) => {
+    const awareness = new awarenessProtocol.Awareness(doc);
+    awareness.setLocalState({ user: { name: 'x' } });
+    const encoder = encoding.createEncoder();
+    encoding.writeVarUint(encoder, 1);
+    encoding.writeVarUint8Array(encoder, awarenessProtocol.encodeAwarenessUpdate(awareness, [doc.clientID]));
+    awareness.destroy();
+    return encoding.toUint8Array(encoder);
+};
+
+// Keep last: it leaves the document server shutting down
+describe('shutting down', () => {
+    it('stops handling messages, so a backlog cannot hold up the final saves, and turns new connections away', async () => {
+        const room = roomId();
+        const a = await yClient(room);
+        const b = await yClient(room);
+        const serverDoc = docs.get(docNameFor(room))!;
+        freezeAllDocuments();
+
+        let cursorsAtB = 0;
+        b.ws.on('message', (data: ArrayBuffer) => {
+            if (new Uint8Array(data)[0] === 1) cursorsAtB++;
+        });
+        a.ws.send(cursorMessage(a.doc));
+        await sleep(400);
+        expect(cursorsAtB).toBe(0);
+
+        const late = new WebSocket(`${base}/${room}?token=${token}`);
+        const code = await new Promise<number>(resolve => {
+            late.on('close', resolve);
+            setTimeout(() => resolve(0), 3000);
+        });
+        expect(code).toBe(1012);
+
+        a.ws.terminate();
+        b.ws.terminate();
+        serverDoc.conns.forEach((_, conn) => conn.terminate());
+        late.terminate();
+    });
+});
+

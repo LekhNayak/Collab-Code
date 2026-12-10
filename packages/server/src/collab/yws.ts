@@ -153,6 +153,10 @@ function send(doc: WSSharedDoc, conn: DocConnection, message: Uint8Array) {
 
 /** Connects a WebSocket to the shared document `docName` */
 export function setupWSConnection(conn: DocConnection, docName: string) {
+    if (closing) {
+        conn.close(1012, 'Server restarting'); // the client tries again, and reaches the next instance
+        return;
+    }
     if (!docs.has(docName) && docs.size >= MAX_LIVE_DOCS) {
         conn.close(1013, 'Server busy, try again shortly');
         return;
@@ -200,8 +204,14 @@ export function setupWSConnection(conn: DocConnection, docName: string) {
     }
 }
 
-/** Shutdown: stop accepting edits on every open document, so nothing changes while the last saves run.
- *  Clients keep their edits and send them to the next instance when they reconnect. */
+let closing = false;
+
+/** Shutdown: read nothing more from any document connection and take no new ones, so a backlog of typing and
+ *  cursors can't hold up the last saves. Clients keep their edits and send them to the next instance. */
 export function freezeAllDocuments() {
-    docs.forEach(doc => doc.conns.forEach((_, conn) => { conn.readOnly = true; }));
+    closing = true;
+    docs.forEach(doc => doc.conns.forEach((_, conn) => {
+        conn.readOnly = true; // for messages already read
+        conn.pause();
+    }));
 }

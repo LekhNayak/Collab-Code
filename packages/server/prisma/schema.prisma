@@ -84,6 +84,7 @@ model File {
   content     String?
   data        Bytes? // raw file bytes
   sha1        String?
+  stateVector Bytes? // set by editor autosaves: whose edits this version contains (collab/persistence.ts)
   size        Int       @default(0)
   workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
 
