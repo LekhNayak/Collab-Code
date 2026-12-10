@@ -276,7 +276,7 @@ function CodeEditor({
         cursorBlinking: 'smooth',
         cursorSmoothCaretAnimation: 'on',
         bracketPairColorization: { enabled: true },
-        padding: { top: 8 },
+        padding: { top: 18 }, // room for a remote cursor's name tag above line 1
         automaticLayout: true,
         // Never let Monaco rewrite a file's line terminators on open (that would mark it unsaved)
         unusualLineTerminators: 'off',
