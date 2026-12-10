@@ -32,6 +32,9 @@ const DOC_PREFIX = 'ws-';
 const FLUSH_WAIT_MS = 1000;
 const FLUSH_MAX_WAIT_MS = 5000;
 const RETRY_MAX_MS = 30000;
+// After a document is created (a restart, or the first person back), how long to wait for the others to reconnect
+// before concluding that the copy it holds is older than the saved one
+const RECONNECT_GRACE_MS = Number(process.env.RECONNECT_GRACE_MS) || 20_000;
 // Larger files can't be opened in the editor. The same limit as what the database keeps: a file you can edit
 // must survive a restart (before, 2-5 MB files could be edited but their changes were lost on restart).
 export const EDIT_MAX_BYTES = store.MAX_FILE_BYTES;
@@ -62,6 +65,7 @@ interface DocState {
     retryMs: number;
     closed: boolean;
     written: Map<string, Written>;
+    createdAt: number;
 }
 const states = new WeakMap<Y.Doc, DocState>();
 
@@ -72,6 +76,38 @@ interface PendingSave {
     buf: Buffer;
     h: string;
     format: { crlf: boolean; bom: boolean };
+    authors: Uint8Array;
+}
+
+// Whose edits a version of the document contains: its state vector, without the server's own entries (metadata a
+// client may never have received)
+function authorsOf(doc: Y.Doc): Uint8Array {
+    const vector = Y.decodeStateVector(Y.encodeStateVector(doc));
+    vector.delete(doc.clientID);
+    return Y.encodeStateVector(vector);
+}
+
+// Does this document have every edit a saved version was made from? (Deletions aren't counted: at worst a line
+// someone deleted comes back, nothing is lost.)
+function hasSeen(doc: Y.Doc, authors: Uint8Array): boolean {
+    const have = Y.decodeStateVector(Y.encodeStateVector(doc));
+    return [...Y.decodeStateVector(authors)].every(([client, clock]) => (have.get(client) ?? 0) >= clock);
+}
+
+// The disk holds something this document doesn't know it saved. Either the file was changed behind its back (a git
+// pull, an upload), which wins; or it is an earlier autosave whose confirmation never reached anyone, because the
+// server stopped first. Then the editor wins, as long as it has everything that went into that save.
+async function whichWins(doc: Y.Doc, state: DocState, p: string, abs: string): Promise<'editor' | 'disk' | 'wait'> {
+    let authors: Uint8Array | null;
+    try {
+        authors = await store.autosaveAuthors(state.ws, p, fs.readFileSync(abs));
+    } catch (err) {
+        console.error(`[Collab] Could not check ${state.ws}${p} against the database:`, err);
+        return 'wait';
+    }
+    if (!authors) return 'disk';
+    if (hasSeen(doc, authors)) return 'editor';
+    return !state.closed && Date.now() - state.createdAt < RECONNECT_GRACE_MS ? 'wait' : 'disk';
 }
 
 const statOf = (abs: string) => {
@@ -132,6 +168,26 @@ function replaceText(doc: Y.Doc, p: string, text: string, meta: SavedMeta): void
                 ytext.insert(start, text.slice(start, endNew));
             }
         }
+        savedOf(doc).set(p, meta);
+    }, DISK_ORIGIN);
+}
+
+// Only the server creates a file's shared text, so a client replacing one that is already there has brought back a
+// copy from an earlier life of the document (it was away while everyone left, and the file was loaded afresh since).
+// Yjs keeps one of the two by random id; what the room has been working in, and saving, wins.
+function keepCurrentCopy(doc: Y.Doc, state: DocState, p: string): void {
+    let onDisk: ReturnType<typeof readDisk> = null;
+    try {
+        onDisk = readDisk(gitService.resolveFilePath(state.ws, p));
+    } catch {
+        return;
+    }
+    if (!onDisk) return;
+    const { text, meta } = onDisk;
+    console.warn(`[Collab] ${state.ws}${p}: an old copy came back; keeping the current one`);
+    state.dirty.delete(p);
+    doc.transact(() => {
+        filesOf(doc).set(p, new Y.Text(text));
         savedOf(doc).set(p, meta);
     }, DISK_ORIGIN);
 }
@@ -199,7 +255,7 @@ async function writeDirtyToDisk(doc: Y.Doc): Promise<DiskResult> {
         const meta = saved.get(p);
         const last = state.written.get(p);
         // Already on disk and in the database: edited back to what was saved
-        if (last ? last.h === h && last.committed : meta?.h === h) continue;
+        if (last && last.h === h && last.committed) continue;
 
         // Read the disk only if it may hold something this process didn't write
         const stat = statOf(abs);
@@ -207,13 +263,32 @@ async function writeDirtyToDisk(doc: Y.Doc): Promise<DiskResult> {
         const onDisk = unchanged ? null : readDisk(abs);
         const diskHash = unchanged ? last!.h : onDisk?.meta.h;
 
+        // Nothing to save: the disk has what the editor last saved
+        if (!last && meta?.h === h && diskHash === h) continue;
+
         if (meta && onDisk && diskHash !== meta.h && diskHash !== h && diskHash !== last?.h) {
-            // The file changed on disk since this doc last saved it — typically a client that was
-            // offline reconnecting with old content. The disk wins.
-            console.warn(`[Collab] ${ws}${p} changed on disk; replacing stale editor content`);
-            replaceText(doc, p, onDisk.text, onDisk.meta);
-            state.written.delete(p);
-            continue;
+            const winner = await whichWins(doc, state, p, abs);
+            if (winner === 'wait') {
+                failed.push(p); // stays unsaved and is looked at again
+                continue;
+            }
+            if (winner === 'disk') {
+                console.warn(`[Collab] ${ws}${p} changed on disk; replacing stale editor content`);
+                replaceText(doc, p, onDisk.text, onDisk.meta);
+                state.written.delete(p);
+                continue;
+            }
+        } else if (!last && meta?.h === h && onDisk && diskHash !== h) {
+            // An unedited copy that no longer matches the disk: someone saved something newer while it was away
+            const winner = await whichWins(doc, state, p, abs);
+            if (winner === 'wait') {
+                failed.push(p);
+                continue;
+            }
+            if (winner === 'disk') {
+                replaceText(doc, p, onDisk.text, onDisk.meta);
+                continue;
+            }
         }
 
         const format = meta ?? onDisk?.meta ?? { crlf: false, bom: false };
@@ -224,7 +299,7 @@ async function writeDirtyToDisk(doc: Y.Doc): Promise<DiskResult> {
                 fs.writeFileSync(abs, buf);
             }
             remember(state, p, abs, h, false);
-            pending.push({ p, ytext, buf, h, format: { crlf: format.crlf, bom: format.bom } });
+            pending.push({ p, ytext, buf, h, format: { crlf: format.crlf, bom: format.bom }, authors: authorsOf(doc) });
         } catch (err) {
             console.error(`[Collab] Failed to write ${ws}${p}:`, err);
             failed.push(p);
@@ -244,7 +319,7 @@ async function commitToDb(doc: Y.Doc, { pending, failed: diskFailed }: DiskResul
         await inDbOrder(ws, async () => {
             for (const item of pending) {
                 try {
-                    await store.upsertFile(ws, item.p, item.buf);
+                    await store.upsertFile(ws, item.p, item.buf, item.authors);
                 } catch (err) {
                     console.error(`[Collab] Failed to save ${ws}${item.p}:`, err);
                     failed.add(item.p);
@@ -286,7 +361,7 @@ export function initCollabPersistence(): void {
             try {
                 const ws = workspaceOf(docName);
                 if (!ws) return;
-                const state: DocState = { ws, dirty: new Set(), timer: null, firstDirtyAt: 0, retryMs: FLUSH_WAIT_MS, closed: false, written: new Map() };
+                const state: DocState = { ws, dirty: new Set(), timer: null, firstDirtyAt: 0, retryMs: FLUSH_WAIT_MS, closed: false, written: new Map(), createdAt: Date.now() };
                 states.set(doc, state);
 
                 const files = filesOf(doc);
@@ -296,7 +371,8 @@ export function initCollabPersistence(): void {
                         if (event.target === files) {
                             // Entries re-added by a client reconnecting with state from an earlier doc
                             event.changes.keys.forEach((change, key) => {
-                                if (change.action !== 'delete') state.dirty.add(key);
+                                if (change.action === 'add') state.dirty.add(key);
+                                else if (change.action === 'update') keepCurrentCopy(doc, state, key);
                             });
                         } else if (typeof event.path[0] === 'string') {
                             state.dirty.add(event.path[0]);

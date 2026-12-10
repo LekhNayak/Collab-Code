@@ -91,3 +91,5 @@ Click through this list after a change that touches the client, or before a rele
 ## Measuring performance
 
 `GET /internal/metrics` (see [Deployment](deployment.md#measuring)) shows what to compare before and after a change: database queries in the last minute (0 when nobody is using the app), memory, event-loop delay and open WebSockets by kind.
+
+For numbers under load there is a load test (`npm run load` in `packages/server`): simulated editors using the app's own client, latency markers, integrity checks, a server restart test and a contest scenario. How it works is in [`packages/server/test/load/README.md`](../packages/server/test/load/README.md), and what it measured is in [Load test](load-test.md).

@@ -108,7 +108,8 @@ export async function ensureOnDisk(ws: string): Promise<void> {
     checked.add(ws);
 }
 
-export async function upsertFile(ws: string, filePath: string, buf: Buffer): Promise<void> {
+/** `authors` is passed by the editor's autosave only; any other write clears it */
+export async function upsertFile(ws: string, filePath: string, buf: Buffer, authors?: Uint8Array): Promise<void> {
     const p = normalizePath(filePath);
     if (!isPersistedPath(p)) return;
     if (buf.length > MAX_FILE_BYTES) {
@@ -117,12 +118,21 @@ export async function upsertFile(ws: string, filePath: string, buf: Buffer): Pro
         return;
     }
     await ensureRow(ws);
-    const fields = { data: buf, sha1: sha1(buf), size: buf.length };
+    const fields = { data: buf, sha1: sha1(buf), size: buf.length, stateVector: authors ? Buffer.from(authors) : null };
     await prisma.file.upsert({
         where: { workspaceId_path: { workspaceId: ws, path: p } },
         create: { workspaceId: ws, path: p, name: path.posix.basename(p), type: 'FILE', ...fields },
         update: fields,
     });
+}
+
+/** Whose edits `buf` was saved from, if it is exactly the version an autosave last stored; otherwise null */
+export async function autosaveAuthors(ws: string, filePath: string, buf: Buffer): Promise<Uint8Array | null> {
+    const row = await prisma.file.findUnique({
+        where: { workspaceId_path: { workspaceId: ws, path: normalizePath(filePath) } },
+        select: { sha1: true, stateVector: true },
+    });
+    return row?.stateVector && row.sha1 === sha1(buf) ? row.stateVector : null;
 }
 
 // Removes a file, or a directory and everything under it
@@ -217,7 +227,7 @@ export async function syncDiskToDb(ws: string): Promise<{ persisted: number; ski
     for (let i = 0; i < updates.length; i += BATCH) {
         await prisma.$transaction(updates.slice(i, i + BATCH).map(u => prisma.file.update({
             where: { workspaceId_path: { workspaceId: ws, path: u.path } },
-            data: { data: u.data, sha1: u.sha1, size: u.size },
+            data: { data: u.data, sha1: u.sha1, size: u.size, stateVector: null },
         })));
     }
     for (let i = 0; i < removed.length; i += BATCH) {

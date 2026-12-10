@@ -8,6 +8,7 @@
 import { useEffect, useRef, useState } from 'react';
 import * as Y from 'yjs';
 import { WebsocketProvider } from 'y-websocket';
+import { stopPresenceEcho } from './presenceEcho';
 import { WS_BASE } from '../config';
 import { openFile as apiOpenFile } from '../api';
 import { cyrb53, type SavedMeta } from './hash';
@@ -54,6 +55,7 @@ export function useCollabWorkspace(
             disableBc: true,
         });
         stopOnRefusal(provider);
+        stopPresenceEcho(provider);
         provider.awareness.setLocalStateField('user', {
             name: user.name,
             id: user.id,
