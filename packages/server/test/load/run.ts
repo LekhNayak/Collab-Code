@@ -16,6 +16,7 @@
 //   --target local|prod     local (default) or the deployed server; prod needs --yes-prod and test/load/.env.prod
 //   --container <profile>   local only: run the production image limited like Render's free plan (render-free)
 //                           or with one CPU (one-cpu), and remove it afterwards
+//   --cpu-prof              with --container: write a CPU profile of the server into the results folder
 //   --with-runner           with --container: also start a throwaway runner (for the contest command)
 //   --duration <s>          typing time per step (default 60)     --workers <n>   worker threads (default 6)
 
@@ -27,7 +28,7 @@ import { measureRtt, waitHealthy } from './api.ts';
 import { dbHost, loadConfig, RESULTS_DIR } from './config.ts';
 import type { Config, Target } from './config.ts';
 import { cleanup, footprint, leftovers, makePrisma, newRunId, seedUsers } from './db.ts';
-import { PROFILES, removeRunner, removeServer, RUNNER_TOKEN, serverLogs, startRunner, startServer, stopServer } from './docker.ts';
+import { copyProfile, PROFILES, removeRunner, removeServer, RUNNER_TOKEN, serverLogs, startRunner, startServer, stopServer } from './docker.ts';
 import { runDocCap } from './cap.ts';
 import { runContest } from './contest.ts';
 import { Sampler } from './sampler.ts';
@@ -42,6 +43,7 @@ const { positionals, values } = parseArgs({
         'yes-prod': { type: 'boolean', default: false },
         container: { type: 'string' },
         'with-runner': { type: 'boolean', default: false },
+        'cpu-prof': { type: 'boolean', default: false },
         sizes: { type: 'string' },
         participants: { type: 'string', default: '100' },
         submitters: { type: 'string', default: '30' },
@@ -152,7 +154,7 @@ async function main() {
             if (!profile) throw new Error(`--container must be one of ${Object.keys(PROFILES).join(', ')}`);
             await removeServer();
             log(`starting colab-server image: ${profile.cpus} CPU, ${profile.memory}`);
-            bootMs = await startServer(cfg, profile, values['with-runner'] ? { runnerToken: RUNNER_TOKEN } : {});
+            bootMs = await startServer(cfg, profile, { runnerToken: values['with-runner'] ? RUNNER_TOKEN : undefined, cpuProf: values['cpu-prof'] });
             log(`   healthy after ${fmt(bootMs / 1000)} s`);
             if (values['with-runner']) {
                 await removeRunner();
@@ -226,6 +228,10 @@ async function main() {
         }
         if (values.container) {
             fs.writeFileSync(path.join(outDir, 'server.log'), await serverLogs(800));
+            if (values['cpu-prof']) {
+                await stopServer(60);
+                await copyProfile(path.join(outDir, 'prof'));
+            }
             await removeServer();
             await removeRunner();
         }

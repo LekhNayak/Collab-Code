@@ -32,7 +32,7 @@ export async function containerExists(name = CONTAINER): Promise<boolean> {
 }
 
 /** Starts a fresh container (a fresh disk, like a Render restart) and waits until it answers /healthz. Returns the boot time in ms. */
-export async function startServer(cfg: Config, profile: ServerProfile, opts: { runnerToken?: string } = {}): Promise<number> {
+export async function startServer(cfg: Config, profile: ServerProfile, opts: { runnerToken?: string; cpuProf?: boolean } = {}): Promise<number> {
     const port = new URL(cfg.apiUrl).port || '3099';
     const started = Date.now();
     await docker([
@@ -45,6 +45,8 @@ export async function startServer(cfg: Config, profile: ServerProfile, opts: { r
         '-e', 'FRONTEND_URL=http://localhost:5173',
         ...(opts.runnerToken ? ['-e', `RUNNER_TOKENS=${opts.runnerToken}`] : []),
         IMAGE,
+        // --cpu-prof writes its file when the process exits cleanly, so the run stops the container before copying it
+        ...(opts.cpuProf ? ['node', '--cpu-prof', '--cpu-prof-dir=/tmp/prof', 'packages/server/dist/index.js'] : []),
     ]);
     await waitHealthy(cfg, 180_000);
     return Date.now() - started;
@@ -58,6 +60,11 @@ export async function stopServer(graceS = 30): Promise<{ ms: number; exitCode: n
     const { stdout } = await docker(['inspect', '-f', '{{.State.ExitCode}}', CONTAINER]);
     const logs = await docker(['logs', '--tail', '400', CONTAINER]).catch(() => ({ stdout: '', stderr: '' }));
     return { ms, exitCode: Number(stdout.trim()), logsTail: (logs.stdout + logs.stderr).trim() };
+}
+
+/** Copies the CPU profile out of a stopped container */
+export async function copyProfile(toDir: string): Promise<void> {
+    await docker(['cp', `${CONTAINER}:/tmp/prof`, toDir]);
 }
 
 export async function removeServer(): Promise<void> {
