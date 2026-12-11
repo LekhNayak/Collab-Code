@@ -1,0 +1,15 @@
+User-agent: *
+Allow: /$
+Allow: /login
+Allow: /llms.txt
+Disallow: /room/
+Disallow: /e/
+Disallow: /admin
+Disallow: /exam/
+Disallow: /collab
+Disallow: /contests
+Disallow: /c/
+Disallow: /take-exam
+Disallow: /import
+
+Sitemap: https://collabcode.lekh.online/sitemap.xml

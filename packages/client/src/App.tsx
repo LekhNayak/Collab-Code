@@ -43,7 +43,7 @@ function App() {
           <Route path="/login" element={<Login />} />
           <Route
             path="/"
-            element={<PrivateRoute><Hub /></PrivateRoute>}
+            element={<Hub />}
           />
           <Route
             path="/collab"

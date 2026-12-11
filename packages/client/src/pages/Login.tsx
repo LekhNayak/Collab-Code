@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { ArrowRight, Mail, Lock, User } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import Button from '../components/ui/Button';
@@ -11,6 +11,7 @@ import { API_BASE } from '../config';
 
 const Login: React.FC = () => {
     const navigate = useNavigate();
+    const from = (useLocation().state as { from?: { to: string; state?: object } } | null)?.from;
     const [isLogin, setIsLogin] = useState(true);
     const [email, setEmail] = useState('');
     const [password, setPassword] = useState('');
@@ -48,7 +49,7 @@ const Login: React.FC = () => {
                 if (data.isNewUser) {
                     localStorage.setItem('needsGitHubSetup', 'true');
                 }
-                navigate('/');
+                navigate(from?.to ?? '/', { state: from?.state });
             }
         } catch (err) {
             setError('Could not connect to the server');

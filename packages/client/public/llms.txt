@@ -1,0 +1,16 @@
+# Colab Code
+
+> A browser-based code editor for writing code together in real time, running judged coding contests, and holding proctored exams. Nothing to install.
+
+Live app: https://collabcode.lekh.online
+
+## What it does
+
+- Collaborative rooms: shared files with live cursors, roles (owner, editor, viewer), join requests, comments, search, Git and GitHub import.
+- Code execution: a built-in terminal that runs programs, including ones that read input, in many languages.
+- Contests: timed contests with automatic judging, per-test verdicts and a live leaderboard.
+- Exams: proctored exam rooms with a live monitor for the examiner.
+
+## Links
+
+- Source code and documentation: https://github.com/LekhNayak/Collab-Code

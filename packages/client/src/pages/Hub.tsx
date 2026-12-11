@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import type { To } from 'react-router-dom';
 import {
     Users, GraduationCap, Shield, ArrowRight, Github, Linkedin, Mail, Phone, Trophy,
     Plus, LogIn, Check, Clock, X, type LucideIcon,
@@ -179,7 +180,9 @@ export default function Hub() {
     const [showOnboarding, setShowOnboarding] = useState(
         () => localStorage.getItem('needsGitHubSetup') === 'true'
     );
-    const [recent, setRecent] = useState(() => getRecent());
+    // The hub is public so search engines can read it; starting anything needs an account
+    const [authed, setAuthed] = useState(() => !!localStorage.getItem('token'));
+    const [recent, setRecent] = useState(() => (authed ? getRecent() : []));
     const [now] = useState(() => Date.now());
 
     const dismissOnboarding = () => {
@@ -187,8 +190,13 @@ export default function Hub() {
         setShowOnboarding(false);
     };
 
-    const go = (action: PillarAction) => navigate(action.to, action.intent ? { state: { intent: action.intent } } : undefined);
-    const openRecent = (item: RecentItem) => navigate(item.kind === 'room' ? `/room/${item.id}` : `/c/${item.id}`);
+    // Signed-out visitors are sent to sign in first, then on to where they were heading
+    const open = (to: To, state?: object) => {
+        if (authed) navigate(to, { state });
+        else navigate('/login', { state: { from: { to, state } } });
+    };
+    const go = (action: PillarAction) => open(action.to, action.intent ? { intent: action.intent } : undefined);
+    const openRecent = (item: RecentItem) => open(item.kind === 'room' ? `/room/${item.id}` : `/c/${item.id}`);
 
     return (
         <>
@@ -199,16 +207,23 @@ export default function Hub() {
                 <Wordmark />
                 <div className="flex items-center gap-1.5">
                 <ThemeToggle />
-                <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => {
-                        localStorage.removeItem('token');
-                        navigate('/login');
-                    }}
-                >
-                    Log out
-                </Button>
+                {authed ? (
+                    <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => {
+                            localStorage.removeItem('token');
+                            setAuthed(false);
+                            setRecent([]);
+                        }}
+                    >
+                        Log out
+                    </Button>
+                ) : (
+                    <Button variant="primary" size="sm" onClick={() => navigate('/login')}>
+                        Sign in
+                    </Button>
+                )}
                 </div>
               </div>
             </header>
@@ -254,7 +269,7 @@ export default function Hub() {
 
                     <motion.button
                         variants={staggerItem}
-                        onClick={() => navigate('/import')}
+                        onClick={() => open('/import')}
                         className="ui-card-interactive group mt-4 flex w-full items-center gap-4 px-5 py-4 text-left"
                     >
                         <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-tint-2 text-fg">

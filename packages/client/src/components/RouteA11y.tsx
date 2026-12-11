@@ -20,6 +20,7 @@ const TITLES: [pattern: string, title: string][] = [
     ['/c/:code', 'Contest'],
 ];
 const APP = 'Colab Code Editor';
+const LANDING_TITLE = 'Colab Code: Collaborative Online Code Editor, Contests and Exams';
 
 // A single-page app never reloads, so nothing tells assistive tech that a new screen arrived. On each navigation this
 // sets the document title and, unless something already has focus, moves focus to the new page's main region so the
@@ -30,7 +31,8 @@ export default function RouteA11y() {
 
     useEffect(() => {
         const hit = TITLES.find(([pattern]) => matchPath({ path: pattern, end: true }, pathname));
-        document.title = hit ? `${hit[1]} · ${APP}` : APP;
+        // The home and sign-in screens are what crawlers land on, so they keep the descriptive page title from index.html
+        document.title = pathname === '/login' || pathname === '/' ? LANDING_TITLE : hit ? `${hit[1]} · ${APP}` : APP;
 
         // Not on first load: the browser already starts at the top of the page
         if (first.current) {
