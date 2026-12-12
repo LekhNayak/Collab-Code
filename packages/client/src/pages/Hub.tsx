@@ -112,9 +112,9 @@ function PillarCard({ pillar, onAction }: { pillar: Pillar; onAction: (action: P
     );
 }
 
-const RECENT_PAGE = 5;
+const RECENT_PAGE = 3;
 
-// "Jump back in": the last five rooms and contests opened in this browser, the rest on pages
+// "Jump back in": the last three rooms and contests opened in this browser, the rest on pages
 function RecentStrip({ items, now, onOpen, onRemove }: {
     items: RecentItem[];
     now: number;
@@ -127,7 +127,7 @@ function RecentStrip({ items, now, onOpen, onRemove }: {
     const current = Math.min(page, lastPage);
     return (
         <motion.div
-            className="mb-8 w-full"
+            className="mt-7 w-full"
             initial={{ opacity: 0, y: 8 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ delay: 0.15, duration: 0.3 }}
@@ -200,10 +200,10 @@ export default function Hub() {
 
     return (
         <>
-        <div className="relative flex h-[100dvh] w-full flex-col overflow-y-auto overflow-x-hidden bg-canvas font-sans text-fg">
+        <div className="hub-scale relative flex w-full flex-col overflow-y-auto overflow-x-hidden bg-canvas font-sans text-fg">
             <div aria-hidden className="ground-dots pointer-events-none absolute inset-x-0 top-0 h-[460px]" />
             <header className="sticky top-0 z-20 shrink-0 border-b border-line bg-canvas/90 backdrop-blur-md">
-              <div className="mx-auto flex h-16 w-full max-w-[92rem] items-center justify-between px-5 sm:px-8">
+              <div className="mx-auto flex h-16 w-full max-w-[150rem] items-center justify-between px-5 sm:px-8">
                 <Wordmark />
                 <div className="flex items-center gap-1.5">
                 <ThemeToggle />
@@ -228,8 +228,8 @@ export default function Hub() {
               </div>
             </header>
 
-            <main id="main-content" tabIndex={-1} className="relative mx-auto flex w-full max-w-[92rem] focus:outline-none flex-1 flex-col px-5 pb-16 pt-10 sm:px-8 md:pt-14">
-                <div className="mb-14 grid w-full items-center gap-10 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.02fr)] lg:gap-14">
+            <main id="main-content" tabIndex={-1} className="relative mx-auto flex w-full max-w-[150rem] focus:outline-none flex-1 flex-col px-5 pb-12 pt-5 sm:px-8 md:pt-6">
+                <div className="mb-8 grid w-full items-center gap-8 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.02fr)] lg:gap-14">
                     <motion.div
                         className="flex flex-col items-center text-center lg:items-start lg:text-left"
                         initial={{ opacity: 0, y: 12 }}
@@ -242,18 +242,18 @@ export default function Hub() {
                         <p className="max-w-xl text-[15px] leading-relaxed text-fg-2 xl:text-base">
                             Choose your destination. Hop into a collaborative pair programming session, securely take an exam, monitor a live test, or host a coding contest.
                         </p>
+                        {/* Lives beside the demo, in the hero's spare room, so it never pushes the three cards down */}
+                        <RecentStrip items={recent} now={now} onOpen={openRecent} onRemove={item => setRecent(removeRecent(item.kind, item.id))} />
                     </motion.div>
                     <motion.div
                         initial={{ opacity: 0, y: 16 }}
                         animate={{ opacity: 1, y: 0 }}
                         transition={{ duration: 0.6, delay: 0.12, ease: [0.25, 0.8, 0.25, 1] }}
-                        className="mx-auto w-full max-w-[680px] lg:mr-0"
+                        className="mx-auto w-full max-w-[680px] lg:mr-0 lg:max-w-none"
                     >
                         <PresenceDemo />
                     </motion.div>
                 </div>
-
-                <RecentStrip items={recent} now={now} onOpen={openRecent} onRemove={item => setRecent(removeRecent(item.kind, item.id))} />
 
                 <motion.div
                     className="w-full"
@@ -287,7 +287,7 @@ export default function Hub() {
             </main>
 
             <footer className="relative mt-auto shrink-0 border-t border-line px-5 py-8 sm:px-8">
-                <div className="mx-auto flex max-w-[92rem] flex-col items-center justify-between gap-6 md:flex-row">
+                <div className="mx-auto flex max-w-[150rem] flex-col items-center justify-between gap-6 md:flex-row">
                     <div className="flex flex-col items-center gap-0.5 md:items-start">
                         <h3 className="text-sm font-semibold text-fg">Lekh Sanatan Nayak</h3>
                         <p className="text-[13px] text-fg-3">Creator & lead developer</p>

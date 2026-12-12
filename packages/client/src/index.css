@@ -655,3 +655,11 @@ html.theme-switching *::after {
     scroll-behavior: auto !important;
   }
 }
+
+/* The hub scales as one piece on bigger screens (same layout and ratios, larger size) so it fills the window instead of
+   sitting in a narrow column; height is divided by the zoom so the page still fills exactly one viewport. */
+.hub-scale { --hz: 1; zoom: var(--hz); height: calc(100dvh / var(--hz)); }
+@media (min-width: 1600px) { .hub-scale { --hz: 1.2; } }
+@media (min-width: 1900px) { .hub-scale { --hz: 1.35; } }
+@media (min-width: 2400px) { .hub-scale { --hz: 1.75; } }
+@media (min-width: 3200px) { .hub-scale { --hz: 2.4; } }
