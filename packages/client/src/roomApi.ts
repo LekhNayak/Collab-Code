@@ -1,5 +1,5 @@
 import { API_BASE } from './config';
-import { apiFetch } from './api';
+import { apiFetch, type SessionInfo, type WorkspaceStart } from './api';
 
 // Collab room access: roles, join requests, removals and the comment thread (server: routes/collab.ts)
 
@@ -67,9 +67,14 @@ async function call<T>(path: string, init?: { method?: string; body?: unknown })
 
 const room = (id: string) => `/rooms/${encodeURIComponent(id)}`;
 
-export const createRoom = (roomId: string, defaultRole: MemberRole, name: string) =>
-    call<RoomState>('/rooms', { method: 'POST', body: { roomId, defaultRole, name } });
-export const joinRoom = (roomId: string, name: string) => call<RoomState>(`${room(roomId)}/join`, { method: 'POST', body: { name } });
+/** The name an IDE session gets when nobody chose one */
+export const defaultSessionName = () => `Session ${new Date().toLocaleDateString()}`;
+
+export const createRoom = (roomId: string, defaultRole: MemberRole, name: string, sessionName: string) =>
+    call<RoomState & { session?: SessionInfo }>('/rooms', { method: 'POST', body: { roomId, defaultRole, name, sessionName } });
+// `workspace` comes only for someone who is inside
+export const joinRoom = (roomId: string, name: string, sessionName: string) =>
+    call<RoomState & { workspace?: WorkspaceStart }>(`${room(roomId)}/join`, { method: 'POST', body: { name, sessionName } });
 export const setDefaultRole = (roomId: string, defaultRole: MemberRole) => call(room(roomId), { method: 'PATCH', body: { defaultRole } });
 export const setMemberRole = (roomId: string, userId: string, role: MemberRole | 'CO_OWNER') =>
     call(`${room(roomId)}/members/${encodeURIComponent(userId)}/role`, { method: 'POST', body: { role } });
@@ -78,6 +83,5 @@ export const approveRequest = (roomId: string, userId: string, role?: MemberRole
     call(`${room(roomId)}/requests/${encodeURIComponent(userId)}/approve`, { method: 'POST', body: role ? { role } : {} });
 export const approveAll = (roomId: string) => call<{ admitted: number }>(`${room(roomId)}/requests/approve-all`, { method: 'POST' });
 export const rejectRequest = (roomId: string, userId: string) => call(`${room(roomId)}/requests/${encodeURIComponent(userId)}/reject`, { method: 'POST' });
-export const getComments = (roomId: string) => call<RoomComment[]>(`${room(roomId)}/comments`);
 export const postComment = (roomId: string, text: string) => call<RoomComment>(`${room(roomId)}/comments`, { method: 'POST', body: { text } });
 export const deleteComment = (roomId: string, commentId: string) => call(`${room(roomId)}/comments/${encodeURIComponent(commentId)}`, { method: 'DELETE' });

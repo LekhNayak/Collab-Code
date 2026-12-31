@@ -5,11 +5,12 @@
 // reconnect) the page's `onReady` runs, so anything missed while disconnected is picked up by reloading once.
 // While a topic isn't live (server unreachable, or an older server without events) pages fall back to polling.
 import { useEffect, useRef, useState } from 'react';
+import type { SubmissionDetail } from './contestApi';
 import { WS_BASE } from './config';
 
 // What the server sends on a topic (packages/server/src/events/notify.ts)
 export type EventMessage =
-    | { type: 'submission'; contestId: string; id: string; status: string }
+    | { type: 'submission'; contestId: string; id: string; status: string; submission?: SubmissionDetail }
     | { type: 'contest-status'; contestId: string; status: string }
     | { type: 'exam-status'; examId: string; blocked: boolean; removed: boolean; reason?: string | null }
     | { type: 'contest' }

@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef, useMemo, lazy, Suspense } from 'react';
+import { useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import type * as Y from 'yjs';
 import { motion } from 'framer-motion';
@@ -32,6 +32,8 @@ import IconTile from './ui/IconTile';
 import ThemeToggle from './ThemeToggle';
 import Button from './ui/Button';
 import EditorTabs, { type TabInfo } from './EditorTabs';
+import LazyEditor from './LazyEditor';
+import { startEditor } from './startEditor';
 import { getLanguageFromFilename } from '../editorLanguages';
 import { createCursorStore } from '../cursorStore';
 import { useEventTopic } from '../events';
@@ -45,7 +47,7 @@ import RoomGate from './RoomGate';
 import RoomMembers from './RoomMembers';
 import CommentsPanel from './CommentsPanel';
 import { useRoomAccess } from '../collab/useRoomAccess';
-import { ROLE_LABEL } from '../roomApi';
+import { ROLE_LABEL, defaultSessionName } from '../roomApi';
 import { useDialog } from '../contexts/dialog';
 import { useCollabWorkspace, useDirtyPaths, useOnlineCount, useTreeChanges, openCollabFile } from '../collab/useCollabWorkspace';
 import { getTokenUser } from '../auth';
@@ -53,19 +55,63 @@ import { recordRecent } from '../recent';
 import { useProctoring } from '../hooks/useProctoring';
 import { useToast } from '../contexts/toast';
 import ProctoringOverlay from './ProctoringOverlay';
-import { getFileTree, readFile, flushWorkspace, initWorkspace, createFile as apiCreateFile, moveFile as apiMoveFile, deleteFile as apiDeleteFile, getSession, saveSession, createSession, getExtensions, uploadZip, uploadFolder, joinExam, downloadWorkspace, resolveExamRoom, sendTabSwitch, sendFullscreenExit, sendExamAlert, getMyExamSession, type SessionInfo, type ExtensionInfo, type ExamRoom } from '../api';
+import { getFileTree, enterWorkspace, readFile, flushWorkspace, createFile as apiCreateFile, moveFile as apiMoveFile, deleteFile as apiDeleteFile, saveSession, uploadZip, uploadFolder, joinExam, downloadWorkspace, resolveExamRoom, sendTabSwitch, sendFullscreenExit, sendExamAlert, getMyExamSession, type SessionInfo, type FileTreeNode, type ExamRoom } from '../api';
 import '../ide.css';
 
 type SidebarPanel = 'explorer' | 'search' | 'git' | 'users' | 'comments' | 'extensions';
 
-// Monaco is several MB. The room gate, file tree and panels render without it; the editor chunk starts
-// downloading as soon as the IDE mounts (see the prefetch below) and appears when a file is open.
-const loadEditor = () => import('./Editor');
-const CodeEditor = lazy(loadEditor);
-
 // Bottom panel height limits, for dragging, the keyboard and maximize
 const PANEL_MIN = 100;
 const PANEL_MAX = 600;
+
+// Apply theme from installed theme extensions (a session's extensions carry their config)
+function applyThemeFromSession(session: SessionInfo) {
+    const themeExt = session.extensions.find(e => e.extensionId.startsWith('theme-'));
+    if (!themeExt) {
+        // Reset to defaults when no theme is installed
+        const root = document.documentElement;
+        root.style.removeProperty('--bg-primary');
+        root.style.removeProperty('--bg-secondary');
+        root.style.removeProperty('--bg-elevated');
+        root.style.removeProperty('--bg-active');
+        root.style.removeProperty('--text-primary');
+        root.style.removeProperty('--text-secondary');
+        root.style.removeProperty('--text-muted');
+        root.style.removeProperty('--accent-primary');
+        root.style.removeProperty('--accent-primary-rgb');
+        root.style.removeProperty('--accent-secondary');
+        root.style.removeProperty('--accent-error');
+        root.style.removeProperty('--border-subtle');
+        return;
+    }
+    const config = themeExt.config;
+    if (!config) return;
+    const root = document.documentElement;
+    if (config.bgPrimary) root.style.setProperty('--bg-primary', config.bgPrimary);
+    if (config.bgSecondary) root.style.setProperty('--bg-secondary', config.bgSecondary);
+    if (config.bgElevated) root.style.setProperty('--bg-elevated', config.bgElevated);
+    if (config.bgActive) root.style.setProperty('--bg-active', config.bgActive);
+    if (config.textPrimary) root.style.setProperty('--text-primary', config.textPrimary);
+    if (config.textSecondary) root.style.setProperty('--text-secondary', config.textSecondary);
+    if (config.textMuted) root.style.setProperty('--text-muted', config.textMuted);
+    if (config.accentPrimary) {
+        root.style.setProperty('--accent-primary', config.accentPrimary);
+        // The tinted fills (rgba(var(--accent-primary-rgb), .1)) follow the theme's accent
+        const hex = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(config.accentPrimary);
+        if (hex) root.style.setProperty('--accent-primary-rgb', hex.slice(1).map(h => parseInt(h, 16)).join(', '));
+    }
+    if (config.accentSecondary) root.style.setProperty('--accent-secondary', config.accentSecondary);
+    if (config.accentError) root.style.setProperty('--accent-error', config.accentError);
+    if (config.borderSubtle) root.style.setProperty('--border-subtle', config.borderSubtle);
+}
+
+const toFileNodes = (nodes: FileTreeNode[]): FileNode[] =>
+    nodes.map(n => ({
+        name: n.name,
+        path: n.path,
+        type: n.type === 'directory' ? 'folder' : 'file',
+        children: n.children ? toFileNodes(n.children) : undefined,
+    }));
 
 export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?: boolean }) {
     const { roomId } = useParams<{ roomId?: string }>();
@@ -94,8 +140,6 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
     const access = useRoomAccess(roomId, username, !!roomId && !isExamMode);
     const roomReady = access.status === 'off' || access.status === 'active';
     const readOnly = !access.canWrite;
-    const canWriteRef = useRef(access.canWrite);
-    useEffect(() => { canWriteRef.current = access.canWrite; }, [access.canWrite]);
     const dialog = useDialog();
 
     // Shared editor doc for this workspace: one WebSocket for the whole session, file contents
@@ -134,9 +178,6 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
     // Cursor position lives outside React state: only the status bar subscribes to it
     const cursorStore = useMemo(createCursorStore, []);
     const handleCursorChange = useCallback((line: number, column: number) => cursorStore.set(line, column), [cursorStore]);
-    useEffect(() => {
-        void loadEditor(); // fetch Monaco in parallel with the room/tree requests
-    }, []);
     const [copied, setCopied] = useState(false);
     const [files, setFiles] = useState<FileNode[]>([]);
     const [loading, setLoading] = useState(true);
@@ -154,8 +195,9 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
 
     // Session & Extensions state
     const [sessionData, setSessionData] = useState<SessionInfo | null>(null);
-    const [allExtensions, setAllExtensions] = useState<ExtensionInfo[]>([]);
     const sessionSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+    // The open and active tabs the server already has
+    const savedTabs = useRef('');
 
     // Files that couldn't be opened (binary, too large, missing...), shown in place of the editor
     const [openErrors, setOpenErrors] = useState<Record<string, string>>({});
@@ -362,69 +404,22 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
         });
     }, [activeTerminal]);
 
-    // Load file tree from backend
+    // Open the workspace: file tree and saved session. The room's join answer usually has both already; exams and
+    // people admitted while waiting ask for them here.
+    const joinedWorkspace = access.workspace;
     useEffect(() => {
         if (!roomReady) return;
-        const loadFileTree = async () => {
+        let cancelled = false;
+        const open = async () => {
             setLoading(true);
             setError('');
             try {
-                // Initialize workspace if needed (that writes, so people who can only read leave it to someone who can)
-                if (canWriteRef.current) await initWorkspace(workspaceId);
-                const tree = await getFileTree(workspaceId);
-                // Map backend format to FileNode format
-                const mapTree = (nodes: any[]): FileNode[] =>
-                    nodes.map((n: any) => ({
-                        name: n.name,
-                        path: n.path,
-                        type: n.type === 'directory' ? 'folder' : 'file',
-                        children: n.children ? mapTree(n.children) : undefined,
-                    }));
-                setFiles(mapTree(tree));
-            } catch (err: any) {
-                console.error('Failed to load file tree:', err);
-                setError(err.message || 'Failed to load files');
-            } finally {
-                setLoading(false);
-            }
-        };
-        loadFileTree();
-    }, [workspaceId, roomReady]);
-
-    // Load session data + extensions on mount
-    useEffect(() => {
-        if (!roomReady) return;
-        const loadSession = async () => {
-            // Load extensions registry first
-            let extsList: ExtensionInfo[] = [];
-            try {
-                extsList = await getExtensions();
-                setAllExtensions(extsList);
-            } catch {
-                // extensions endpoint may not be ready yet
-            }
-
-            // Load or auto-create session
-            let session: SessionInfo | null = null;
-            try {
-                session = await getSession(workspaceId);
-            } catch {
-                // Session doesn't exist yet — auto-create one
-                try {
-                    session = await createSession(
-                        `Session ${new Date().toLocaleDateString()}`,
-                        workspaceId,
-                        workspaceId,
-                        username
-                    );
-                } catch {
-                    // silent
-                }
-            }
-
-            if (session) {
+                const { tree, session } = await (joinedWorkspace ?? enterWorkspace(workspaceId, username, defaultSessionName()));
+                if (cancelled) return;
+                setFiles(toFileNodes(tree));
+                applyThemeFromSession(session);
+                savedTabs.current = JSON.stringify([session.openTabs ?? [], session.activeTab ?? '']);
                 setSessionData(session);
-                applyThemeFromSession(session, extsList);
 
                 // Restore previously open tabs; their contents stream in through the shared doc
                 if (session.openTabs && session.openTabs.length > 0) {
@@ -440,10 +435,22 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
                         : restoredTabs[0].path;
                     setActiveTab(savedActive);
                 }
+            } catch (err: any) {
+                if (cancelled) return;
+                console.error('Failed to open the workspace:', err);
+                setError(err.message || 'Failed to load files');
             }
+            setLoading(false);
         };
-        loadSession();
-    }, [workspaceId, username, roomReady]);
+        void open();
+        return () => { cancelled = true; };
+    }, [workspaceId, username, roomReady, joinedWorkspace]);
+
+    // No file to show yet: have the editor ready for the first one that's opened
+    const nothingOpen = !loading && !activeTab;
+    useEffect(() => {
+        if (nothingOpen) startEditor().catch(() => {});
+    }, [nothingOpen]);
 
     // Remember this room for the Hub's "Jump back in" list (collab rooms only, not exams)
     const sessionName = sessionData?.name;
@@ -457,14 +464,15 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
     useEffect(() => {
         if (!sessionData) return;
         if (sessionSaveTimer.current) clearTimeout(sessionSaveTimer.current);
+        const openTabs = tabs.map(t => t.path);
+        const next = JSON.stringify([openTabs, activeTab]);
+        if (next === savedTabs.current) return;
         sessionSaveTimer.current = setTimeout(async () => {
+            savedTabs.current = next;
             try {
-                await saveSession(workspaceId, {
-                    openTabs: tabs.map(t => t.path),
-                    activeTab,
-                });
+                await saveSession(workspaceId, { openTabs, activeTab });
             } catch {
-                // silent
+                savedTabs.current = ''; // not stored: the next change saves again
             }
         }, 1500);
         return () => {
@@ -520,67 +528,15 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
             });
     }, [collab, tabs, activeTab, workspaceId, openErrors, filesVersion]);
 
-    // Apply theme from installed theme extensions — takes extensions list as param to avoid stale closure
-    const applyThemeFromSession = useCallback((session: SessionInfo, extsList?: ExtensionInfo[]) => {
-        const themeExt = session.extensions.find(e => e.extensionId.startsWith('theme-'));
-        if (!themeExt) {
-            // Reset to defaults when no theme is installed
-            const root = document.documentElement;
-            root.style.removeProperty('--bg-primary');
-            root.style.removeProperty('--bg-secondary');
-            root.style.removeProperty('--bg-elevated');
-            root.style.removeProperty('--bg-active');
-            root.style.removeProperty('--text-primary');
-            root.style.removeProperty('--text-secondary');
-            root.style.removeProperty('--text-muted');
-            root.style.removeProperty('--accent-primary');
-            root.style.removeProperty('--accent-primary-rgb');
-            root.style.removeProperty('--accent-secondary');
-            root.style.removeProperty('--accent-error');
-            root.style.removeProperty('--border-subtle');
-            return;
-        }
-        // Use passed list or fall back to state
-        const list = extsList || allExtensions;
-        const ext = list.find(e => e.id === themeExt.extensionId);
-        const config = ext?.config || themeExt.config;
-        if (!config) return;
-        const root = document.documentElement;
-        if (config.bgPrimary) root.style.setProperty('--bg-primary', config.bgPrimary);
-        if (config.bgSecondary) root.style.setProperty('--bg-secondary', config.bgSecondary);
-        if (config.bgElevated) root.style.setProperty('--bg-elevated', config.bgElevated);
-        if (config.bgActive) root.style.setProperty('--bg-active', config.bgActive);
-        if (config.textPrimary) root.style.setProperty('--text-primary', config.textPrimary);
-        if (config.textSecondary) root.style.setProperty('--text-secondary', config.textSecondary);
-        if (config.textMuted) root.style.setProperty('--text-muted', config.textMuted);
-        if (config.accentPrimary) {
-            root.style.setProperty('--accent-primary', config.accentPrimary);
-            // The tinted fills (rgba(var(--accent-primary-rgb), .1)) follow the theme's accent
-            const hex = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(config.accentPrimary);
-            if (hex) root.style.setProperty('--accent-primary-rgb', hex.slice(1).map(h => parseInt(h, 16)).join(', '));
-        }
-        if (config.accentSecondary) root.style.setProperty('--accent-secondary', config.accentSecondary);
-        if (config.accentError) root.style.setProperty('--accent-error', config.accentError);
-        if (config.borderSubtle) root.style.setProperty('--border-subtle', config.borderSubtle);
-    }, [allExtensions]);
-
     // Handle extension install/uninstall callback
     const handleExtensionChange = useCallback((updatedSession: SessionInfo) => {
         setSessionData(updatedSession);
         applyThemeFromSession(updatedSession);
-    }, [applyThemeFromSession]);
+    }, []);
 
     const fetchTree = useCallback(async () => {
         try {
-            const tree = await getFileTree(workspaceId);
-            const mapTree = (nodes: any[]): FileNode[] =>
-                nodes.map((n: any) => ({
-                    name: n.name,
-                    path: n.path,
-                    type: n.type === 'directory' ? 'folder' : 'file',
-                    children: n.children ? mapTree(n.children) : undefined,
-                }));
-            setFiles(mapTree(tree));
+            setFiles(toFileNodes(await getFileTree(workspaceId)));
         } catch (err) {
             console.error('Failed to refresh tree:', err);
         }
@@ -606,8 +562,16 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
         return state.running;
     }, [fetchTree]);
 
+    // The tree that came back with our own change, so it shows at once. A fetch already running may be older than the
+    // change, so it runs once more. (The change is also announced to everyone, us included, and that fetch picks up
+    // whatever someone else changed at the same moment.)
+    const applyTree = useCallback((tree: FileTreeNode[]) => {
+        if (treeFetch.current.running) treeFetch.current.again = true;
+        setFiles(toFileNodes(tree));
+    }, []);
+
     // Other people's file changes show up here without a reload, and so does the head count in the status bar.
-    // Our own changes are announced too; skip those when a fetch started after the announcement (it has them).
+    // Skip an announcement when a fetch started after it (that one has the change).
     useTreeChanges(collab, announcedAt => {
         if (treeFetch.current.lastStart >= announcedAt) return;
         void refreshTree();
@@ -618,8 +582,7 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
         if (!name.trim()) return;
         try {
             const path = '/' + name.trim();
-            await apiCreateFile(workspaceId, path, isFolder);
-            await refreshTree();
+            applyTree((await apiCreateFile(workspaceId, path, isFolder, undefined, !isFolder)).tree);
             setCreatingFile(null);
             setNewFileName('');
             // Auto-open the new file
@@ -633,14 +596,13 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
             console.error('Failed to create:', err);
             toast.error(`Could not create ${name.trim()}`, err.message);
         }
-    }, [workspaceId, refreshTree, toast]);
+    }, [workspaceId, applyTree, toast]);
 
     const handleNestedCreateFile = useCallback(async (parentPath: string, name: string, isFolder: boolean) => {
         if (!name.trim()) return;
         try {
             const fullPath = parentPath === '/' ? `/${name.trim()}` : `${parentPath}/${name.trim()}`;
-            await apiCreateFile(workspaceId, fullPath, isFolder);
-            await refreshTree();
+            applyTree((await apiCreateFile(workspaceId, fullPath, isFolder, undefined, !isFolder)).tree);
             if (!isFolder) {
                 const lang = getLanguageFromFilename(name);
                 setTabs(prev => [...prev, { path: fullPath, name: name.trim(), language: lang }]);
@@ -651,7 +613,7 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
             console.error('Failed to create:', err);
             toast.error(`Could not create ${name.trim()}`, err.message);
         }
-    }, [workspaceId, refreshTree, toast]);
+    }, [workspaceId, applyTree, toast]);
 
     const handleDownloadFile = useCallback(async (path?: string) => {
         try {
@@ -664,8 +626,7 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
     const handleMoveFile = useCallback(async (oldPath: string, newPath: string) => {
         movingPaths.current.add(oldPath);
         try {
-            await apiMoveFile(workspaceId, oldPath, newPath);
-            await refreshTree();
+            applyTree((await apiMoveFile(workspaceId, oldPath, newPath)).tree);
             // Update tabs if the moved file was open (they re-open from the new path)
             setTabs(prev => prev.map(t => {
                 if (t.path === oldPath || t.path.startsWith(oldPath + '/')) {
@@ -690,12 +651,11 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
         } finally {
             movingPaths.current.delete(oldPath);
         }
-    }, [workspaceId, refreshTree, toast]);
+    }, [workspaceId, applyTree, toast]);
 
     const handleDeleteFile = useCallback(async (path: string) => {
         try {
-            await apiDeleteFile(workspaceId, path);
-            await refreshTree();
+            applyTree((await apiDeleteFile(workspaceId, path)).tree);
             // Close tab if open
             closeTabs([path]);
             toast.success(`Deleted ${path.split('/').pop()}`, path);
@@ -703,7 +663,7 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
             console.error('Failed to delete:', err);
             toast.error(`Could not delete ${path.split('/').pop()}`, err.message);
         }
-    }, [workspaceId, refreshTree, closeTabs, toast]);
+    }, [workspaceId, applyTree, closeTabs, toast]);
 
     const handleRenameFile = useCallback(async (oldPath: string, newName: string) => {
         const parentDir = oldPath.substring(0, oldPath.lastIndexOf('/'));
@@ -732,14 +692,14 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
         setUploadStatus({ type: 'uploading', message: 'Uploading ZIP...' });
         try {
             const result = await uploadZip(workspaceId, file);
-            await refreshTree();
+            applyTree(result.tree);
             toast.success('ZIP uploaded', `${result.uploaded} files extracted from ${file.name}`);
         } catch (err: any) {
             toast.error('ZIP upload failed', err.message);
         } finally {
             setUploadStatus(null);
         }
-    }, [workspaceId, refreshTree, toast]);
+    }, [workspaceId, applyTree, toast]);
 
     const handleUploadFolder = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
         const files = e.target.files;
@@ -749,14 +709,14 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
         setUploadStatus({ type: 'uploading', message: `Uploading ${files.length} files...` });
         try {
             const result = await uploadFolder(workspaceId, files);
-            await refreshTree();
+            applyTree(result.tree);
             toast.success('Folder uploaded', `${result.uploaded} files uploaded`);
         } catch (err: any) {
             toast.error('Folder upload failed', err.message);
         } finally {
             setUploadStatus(null);
         }
-    }, [workspaceId, refreshTree, toast]);
+    }, [workspaceId, applyTree, toast]);
 
     // ---- Terminal file-system callbacks ----
     const flattenTree = useCallback((nodes: FileNode[], result: { name: string; path: string; type: string }[] = []) => {
@@ -768,20 +728,17 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
     }, []);
 
     const terminalCreateFile = useCallback(async (path: string, isFolder: boolean) => {
-        await apiCreateFile(workspaceId, path, isFolder);
-        await refreshTree();
-    }, [workspaceId, refreshTree]);
+        applyTree((await apiCreateFile(workspaceId, path, isFolder)).tree);
+    }, [workspaceId, applyTree]);
 
     const terminalDeleteFile = useCallback(async (path: string) => {
-        await apiDeleteFile(workspaceId, path);
-        await refreshTree();
+        applyTree((await apiDeleteFile(workspaceId, path)).tree);
         closeTabs([path]);
-    }, [workspaceId, refreshTree, closeTabs]);
+    }, [workspaceId, applyTree, closeTabs]);
 
     const terminalMoveFile = useCallback(async (oldPath: string, newPath: string) => {
-        await apiMoveFile(workspaceId, oldPath, newPath);
-        await refreshTree();
-    }, [workspaceId, refreshTree]);
+        applyTree((await apiMoveFile(workspaceId, oldPath, newPath)).tree);
+    }, [workspaceId, applyTree]);
 
     const terminalReadFile = useCallback(async (path: string): Promise<string> => {
         const content = await readFile(workspaceId, path);
@@ -1322,21 +1279,19 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
                     <div className="editor-content">
                         {activeTab ? (
                             <>
-                                <Suspense fallback={<div role="status" style={{ color: 'var(--text-secondary)', padding: 20, fontFamily: 'var(--font-mono)' }}>Loading editor...</div>}>
-                                    <CodeEditor
-                                        path={activeTab}
-                                        language={activeLanguage}
-                                        ytext={activeYText}
-                                        openPaths={tabPaths}
-                                        awareness={collab?.provider.awareness ?? null}
-                                        roomId={collabRoomId}
-                                        readOnly={readOnly}
-                                        examId={resolvedExamId || undefined}
-                                        onCursorChange={handleCursorChange}
-                                        onAlert={setEditorAlert}
-                                        reveal={reveal}
-                                    />
-                                </Suspense>
+                                <LazyEditor
+                                    path={activeTab}
+                                    language={activeLanguage}
+                                    ytext={activeYText}
+                                    openPaths={tabPaths}
+                                    awareness={collab?.provider.awareness ?? null}
+                                    roomId={collabRoomId}
+                                    readOnly={readOnly}
+                                    examId={resolvedExamId || undefined}
+                                    onCursorChange={handleCursorChange}
+                                    onAlert={setEditorAlert}
+                                    reveal={reveal}
+                                />
                                 {!activeYText && (
                                     <div className={`editor-status-overlay${openErrors[activeTab] ? ' error' : ''}`}>
                                         {openErrors[activeTab] ?? 'Opening file…'}

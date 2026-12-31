@@ -2,8 +2,8 @@ import { useState, useEffect } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { Plus, LogIn, Copy, Users, Code2, Clock, Puzzle, Trash2, ArrowRight, CheckCheck } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { getSessions, createSession, deleteSession, type SessionInfo } from '../api';
-import { createRoom, ROLE_HELP, ROLE_LABEL, type MemberRole } from '../roomApi';
+import { getSessions, deleteSession, type SessionInfo } from '../api';
+import { createRoom, defaultSessionName, ROLE_HELP, ROLE_LABEL, type MemberRole } from '../roomApi';
 import PageShell from '../components/ui/PageShell';
 import Button from '../components/ui/Button';
 import Field from '../components/ui/Field';
@@ -70,21 +70,14 @@ export default function RoomPage() {
         localStorage.setItem('collab-username', username.trim());
         const roomId = generateRoomId();
 
+        const name = sessionName.trim() || defaultSessionName();
         // The room (and so its owner and the role newcomers get) is recorded first; nothing else makes sense without it
         try {
-            await createRoom(roomId, joinRole, username.trim());
+            const { session } = await createRoom(roomId, joinRole, username.trim(), name);
+            if (session) setSessions(prev => [session, ...prev]);
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Could not create the room');
             return;
-        }
-
-        const name = sessionName.trim() || `Session ${new Date().toLocaleDateString()}`;
-        try {
-            await createSession(name, roomId, roomId, username.trim());
-            const updated = await getSessions();
-            setSessions(updated);
-        } catch (err: any) {
-            console.error('Failed to save session:', err);
         }
 
         setCreatedRoomId(roomId);

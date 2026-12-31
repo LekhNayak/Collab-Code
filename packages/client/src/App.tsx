@@ -1,5 +1,6 @@
-import { lazy, Suspense } from 'react';
-import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
+import { lazy, Suspense, useEffect, useRef } from 'react';
+import { BrowserRouter as Router, Routes, Route, Navigate, useLocation } from 'react-router-dom';
+import { startPage } from './startPage';
 import Login from './pages/Login';
 import RoomPage from './pages/Room';
 import AdminDashboard from './pages/AdminDashboard';
@@ -28,6 +29,18 @@ const PrivateRoute = ({ children }: { children: React.ReactNode }) => {
   return isAuthenticated ? <>{children}</> : <Navigate to="/login" />;
 };
 
+// Starts every page opened from inside the app; main.tsx has started the first one already
+function StartPage() {
+  const { pathname } = useLocation();
+  const started = useRef(pathname);
+  useEffect(() => {
+    if (started.current === pathname) return;
+    started.current = pathname;
+    startPage(pathname);
+  }, [pathname]);
+  return null;
+}
+
 function App() {
   return (
     <ThemeProvider>
@@ -35,6 +48,7 @@ function App() {
       <ToastProvider>
       <DialogProvider>
       <Router>
+        <StartPage />
         <SkipLink />
         <RouteA11y />
         <ServerWakeBanner />

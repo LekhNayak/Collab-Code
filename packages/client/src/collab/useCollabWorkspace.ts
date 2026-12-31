@@ -38,40 +38,79 @@ export function stopOnRefusal(provider: WebsocketProvider) {
     });
 }
 
-export function useCollabWorkspace(
-    roomId: string | undefined,
-    user: { name: string; id: string | null },
-    enabled = true,
-): CollabWorkspace | null {
+type User = { name: string; id: string | null };
+
+function connect(roomId: string, user: User): CollabWorkspace {
+    const doc = new Y.Doc();
+    const token = localStorage.getItem('token') || '';
+    // `open`: we have nothing yet. The document and the files we're likely to show then come with the connection,
+    // instead of one request after another.
+    const params: Record<string, string> = { ...(token ? { token } : {}), open: '1' };
+    const provider = new WebsocketProvider(WS_BASE, roomId, doc, {
+        params,
+        // Same-browser tabs would otherwise sync directly, mixing up e.g. two students' exam docs
+        disableBc: true,
+    });
+    // From then on we have a copy: a reconnect compares it with the server's
+    provider.once('sync', () => { delete params.open; });
+    stopOnRefusal(provider);
+    stopPresenceEcho(provider);
+    provider.awareness.setLocalStateField('user', {
+        name: user.name,
+        id: user.id,
+        color: CURSOR_COLORS[Math.floor(Math.random() * CURSOR_COLORS.length)],
+    });
+    console.log(`[Collab] Connecting to room: ${roomId} as ${user.name}`);
+    return { doc, provider, files: doc.getMap('files'), saved: doc.getMap('saved') };
+}
+
+function close({ doc, provider }: CollabWorkspace) {
+    provider.destroy();
+    // destroy() also drops the provider's listeners (stopOnRefusal included) but connect() would still work:
+    // a stale reference calling it would reconnect forever. Nothing may reconnect a destroyed provider.
+    provider.connect = () => {};
+    doc.destroy();
+}
+
+// A connection made before the page that will use it is ready for it (startPage.ts)
+let early: { roomId: string; user: User; workspace: CollabWorkspace } | null = null;
+let inUse: string | null = null; // the room the page is connected to
+
+export function connectEarly(roomId: string, user: User) {
+    if (inUse === roomId || early?.roomId === roomId) return;
+    if (early) close(early.workspace); // for another room, never used
+    const mine = { roomId, user, workspace: connect(roomId, user) };
+    early = mine;
+    setTimeout(() => {
+        if (early !== mine) return;
+        early = null; // the page didn't come for it: not let in, or gone elsewhere
+        close(mine.workspace);
+    }, 15_000);
+}
+
+function takeEarly(roomId: string, user: User): CollabWorkspace | null {
+    if (!early || early.roomId !== roomId || early.user.id !== user.id || early.user.name !== user.name) return null;
+    const { workspace } = early;
+    early = null;
+    // Refused back then (not let in yet), and stopped trying: now it may
+    if (!workspace.provider.shouldConnect) workspace.provider.connect();
+    return workspace;
+}
+
+export function useCollabWorkspace(roomId: string | undefined, user: User, enabled = true): CollabWorkspace | null {
     const [workspace, setWorkspace] = useState<CollabWorkspace | null>(null);
 
     useEffect(() => {
         if (!roomId || !enabled) return;
-        const doc = new Y.Doc();
-        const token = localStorage.getItem('token') || '';
-        const provider = new WebsocketProvider(WS_BASE, roomId, doc, {
-            params: token ? { token } : {},
-            // Same-browser tabs would otherwise sync directly, mixing up e.g. two students' exam docs
-            disableBc: true,
-        });
-        stopOnRefusal(provider);
-        stopPresenceEcho(provider);
-        provider.awareness.setLocalStateField('user', {
-            name: user.name,
-            id: user.id,
-            color: CURSOR_COLORS[Math.floor(Math.random() * CURSOR_COLORS.length)],
-        });
+        const me = { name: user.name, id: user.id };
+        const opened = takeEarly(roomId, me) ?? connect(roomId, me);
+        inUse = roomId;
         // Publishing the connection we just opened is the point of this effect
         // eslint-disable-next-line react-hooks/set-state-in-effect
-        setWorkspace({ doc, provider, files: doc.getMap('files'), saved: doc.getMap('saved') });
-        console.log(`[Collab] Connecting to room: ${roomId} as ${user.name}`);
-
+        setWorkspace(opened);
         return () => {
-            provider.destroy();
-            // destroy() also drops the provider's listeners (stopOnRefusal included) but connect() would still work:
-            // a stale reference calling it would reconnect forever. Nothing may reconnect a destroyed provider.
-            provider.connect = () => {};
-            doc.destroy();
+            inUse = null;
+            close(opened);
             setWorkspace(null);
         };
     }, [roomId, user.name, user.id, enabled]);
@@ -96,14 +135,14 @@ function waitForSync(provider: WebsocketProvider): Promise<void> {
     });
 }
 
-function waitForKey<T>(map: Y.Map<T>, key: string): { promise: Promise<void>; cancel: () => void } {
+function waitForKey<T>(map: Y.Map<T>, key: string, timeoutMs: number): { promise: Promise<void>; cancel: () => void } {
     let cancel = () => {};
     const promise = new Promise<void>((resolve, reject) => {
         if (map.has(key)) return resolve();
         const timer = setTimeout(() => {
             cancel();
             reject(new Error('Timed out loading the file'));
-        }, OPEN_TIMEOUT_MS);
+        }, timeoutMs);
         const onChange = () => {
             if (!map.has(key)) return;
             cancel();
@@ -118,21 +157,29 @@ function waitForKey<T>(map: Y.Map<T>, key: string): { promise: Promise<void>; ca
     return { promise, cancel };
 }
 
-// Makes sure a file is in the shared doc. Instant if anyone already opened it this session;
-// otherwise the server loads it from disk and it arrives over the WebSocket.
-// `load` asks the server to do that (contests use their own route, which also creates the file).
+// Makes sure a file is in the shared doc. Instant if it came with the connection or anyone already opened it this
+// session; otherwise the server loads it from disk and it arrives over the WebSocket.
+// `load` asks the server to do that where the file may not exist yet (contests use their own route, which creates it), so
+// it isn't worth waiting for the connection first: the server does the waiting.
 export async function openCollabFile(
     ws: CollabWorkspace,
     workspaceId: string,
     path: string,
-    load: () => Promise<unknown> = () => apiOpenFile(workspaceId, path),
+    load?: () => Promise<unknown>,
 ): Promise<void> {
-    await waitForSync(ws.provider);
+    if (!load) await waitForSync(ws.provider);
     if (ws.files.has(path)) return;
     // Subscribe before asking: the update can arrive before the HTTP response
-    const arrival = waitForKey(ws.files, path);
+    const arrival = waitForKey(ws.files, path, load ? CONNECT_TIMEOUT_MS : OPEN_TIMEOUT_MS);
+    const ask = load ?? (() => apiOpenFile(workspaceId, path));
+    const connected = ws.provider.synced;
     try {
-        await load();
+        await ask().catch(async err => {
+            if (connected) throw err;
+            // Our connection took longer than the server waits for one: ask again once it is there
+            await waitForSync(ws.provider);
+            if (!ws.files.has(path)) await ask();
+        });
     } catch (err) {
         arrival.cancel();
         throw err;

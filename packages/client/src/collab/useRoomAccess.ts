@@ -6,6 +6,7 @@
 // admissions, role changes, removals, who is online, and new comments.
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import type { WorkspaceStart } from '../api';
 import { WS_BASE } from '../config';
 import * as api from '../roomApi';
 import type { RoomComment, RoomState } from '../roomApi';
@@ -24,6 +25,8 @@ export interface RoomAccess {
     error: string;
     state: RoomState | null;
     comments: RoomComment[];
+    /** The file tree and session, when the join answer brought them (not after being admitted while waiting) */
+    workspace: WorkspaceStart | null;
     canWrite: boolean;
     canComment: boolean;
     canManage: boolean;
@@ -36,6 +39,7 @@ const RECONNECT_MAX_MS = 10000;
 // What the server pushes on the control channel
 type ControlMessage =
     | { type: 'state'; state: RoomState }
+    | { type: 'comments'; comments: RoomComment[] }
     | { type: 'comment'; comment: RoomComment }
     | { type: 'comment-deleted'; id: string }
     | { type: 'kicked' }
@@ -44,6 +48,7 @@ type ControlMessage =
 export function useRoomAccess(roomId: string | undefined, displayName: string, enabled: boolean): RoomAccess {
     const [state, setState] = useState<RoomState | null>(null);
     const [comments, setComments] = useState<RoomComment[]>([]);
+    const [workspace, setWorkspace] = useState<WorkspaceStart | null>(null);
     const [error, setError] = useState('');
     const [loading, setLoading] = useState(true);
     const [outcome, setOutcome] = useState<'removed' | 'declined' | null>(null);
@@ -55,10 +60,11 @@ export function useRoomAccess(roomId: string | undefined, displayName: string, e
     useEffect(() => {
         if (!active) return;
         let cancelled = false;
-        api.joinRoom(roomId!, displayName)
-            .then(next => {
+        api.joinRoom(roomId!, displayName, api.defaultSessionName())
+            .then(({ workspace: start, ...next }) => {
                 if (cancelled) return;
                 setState(next);
+                setWorkspace(start ?? null);
                 setError('');
                 setLoading(false);
             })
@@ -73,7 +79,7 @@ export function useRoomAccess(roomId: string | undefined, displayName: string, e
     const myStatus = state?.me.status;
     const listening = active && !outcome && (myStatus === 'PENDING' || myStatus === 'ACTIVE');
 
-    // The control channel: reconnects by itself, and reloads the thread each time it connects so nothing is missed
+    // The control channel: reconnects by itself, and is sent the whole thread each time it connects so nothing is missed
     useEffect(() => {
         if (!listening) return;
         let closed = false;
@@ -81,20 +87,18 @@ export function useRoomAccess(roomId: string | undefined, displayName: string, e
         let timer: ReturnType<typeof setTimeout> | undefined;
         let tries = 0;
 
-        const loadComments = () => api.getComments(roomId!).then(list => !closed && setComments(list)).catch(() => {});
-
         const connect = () => {
             const token = encodeURIComponent(localStorage.getItem('token') || '');
             socket = new WebSocket(`${WS_BASE}/${encodeURIComponent(roomId!)}?mode=collab-control&token=${token}`);
             socket.onopen = () => {
                 tries = 0;
-                void loadComments();
             };
             socket.onmessage = (event) => {
                 let message: ControlMessage;
                 try { message = JSON.parse(event.data); } catch { return; }
                 switch (message.type) {
                     case 'state': setState(message.state); break;
+                    case 'comments': setComments(message.comments); break;
                     case 'comment': setComments(list => (list.some(c => c.id === message.comment.id) ? list : [...list, message.comment])); break;
                     case 'comment-deleted': setComments(list => list.filter(c => c.id !== message.id)); break;
                     case 'kicked': setOutcome('removed'); break;
@@ -120,13 +124,14 @@ export function useRoomAccess(roomId: string | undefined, displayName: string, e
     const retry = useCallback(() => {
         setOutcome(null);
         setState(null); // forget the old standing so it can't flash while we ask again
+        setWorkspace(null);
         setError('');
         setLoading(true);
         setAttempt(n => n + 1);
     }, []);
 
     return useMemo<RoomAccess>(() => {
-        if (!active) return { status: 'off', error: '', state: null, comments: [], canWrite: true, canComment: true, canManage: false, retry };
+        if (!active) return { status: 'off', error: '', state: null, comments: [], workspace: null, canWrite: true, canComment: true, canManage: false, retry };
         let status: RoomStatus;
         if (outcome) status = outcome;
         else if (!state) status = loading ? 'joining' : 'error';
@@ -139,10 +144,11 @@ export function useRoomAccess(roomId: string | undefined, displayName: string, e
             error,
             state,
             comments,
+            workspace: status === 'active' ? workspace : null,
             canWrite: status === 'active' && !!me?.canWrite,
             canComment: status === 'active' && !!me?.canComment,
             canManage: status === 'active' && !!me?.canManage,
             retry,
         };
-    }, [active, outcome, state, loading, error, comments, retry]);
+    }, [active, outcome, state, loading, error, comments, workspace, retry]);
 }

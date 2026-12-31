@@ -1,14 +1,29 @@
 import { API_BASE } from './config';
 
-const fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+// Before a cross-origin call with an Authorization or JSON header, or a method other than GET and POST, the browser asks
+// the server for permission (a CORS preflight): one more round trip on nearly every call. A plain-text POST needs none, so
+// calls travel as one, "<method> <token>" on the first line and the JSON body after it, and the server turns them back
+// into the call they stand for (server: middleware/plainRequests.ts). Uploads and large bodies go the ordinary way.
+const MAX_PLAIN_BODY = 64 * 1024;
+let serverReadsPlain = true;
+
+const send = async (input: RequestInfo | URL, init?: RequestInit) => {
     const token = localStorage.getItem('token');
-    const headers: Record<string, string> = init?.headers ? { ...(init.headers as Record<string, string>) } : {};
+    const body = init?.body ?? '';
+    const ordinary = () => window.fetch(input, {
+        ...init,
+        headers: { ...(init?.headers as Record<string, string>), ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    });
+    const plain = serverReadsPlain && token && typeof body === 'string' && body.length <= MAX_PLAIN_BODY;
 
-    if (token) {
-        headers['Authorization'] = `Bearer ${token}`;
+    let response = await (plain
+        ? window.fetch(input, { ...init, method: 'POST', headers: undefined, body: `${init?.method ?? 'GET'} ${token}\n${body}` })
+        : ordinary());
+    // While a release rolls out, this page can be newer than the server, which then sees a call without a token
+    if (plain && response.status === 401 && (await response.clone().text()).includes('No token provided')) {
+        serverReadsPlain = false;
+        response = await ordinary();
     }
-
-    const response = await window.fetch(input, { ...init, headers });
 
     if (response.status === 401) {
         // If we get an unauthorized error, the token is likely invalid or expired
@@ -22,6 +37,31 @@ const fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     return readableErrors(response);
 };
 
+// Answers to calls made before the page that needs them had loaded (see startEarly)
+const early = new Map<string, Promise<Response>>();
+let starting = false;
+
+const fetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const call = [localStorage.getItem('token'), init?.method ?? 'GET', input, init?.body ?? ''].join(' ');
+    const waiting = early.get(call);
+    if (waiting) {
+        early.delete(call);
+        return waiting;
+    }
+    const answer = send(input, init);
+    if (!starting) return answer;
+    early.set(call, answer);
+    setTimeout(() => early.delete(call), 15_000); // nobody came for it: a later call wants a fresh answer
+    return answer.then(res => res.clone());
+};
+
+/** Makes a call that a page still loading is about to make. When it does, it gets this answer instead of asking again. */
+export function startEarly(call: () => Promise<unknown>) {
+    starting = true;
+    call().catch(() => {}); // whoever takes the answer reports what went wrong
+    starting = false;
+}
+
 // Callers read errors with `(await res.json()).error`. A failure that didn't come from the API itself (the
 // platform's page while the free-plan server starts, a proxy error) is HTML, and parsing it would throw a
 // SyntaxError instead of telling the user anything. Turn those into the same { error } shape.
@@ -31,6 +71,8 @@ async function readableErrors(response: Response): Promise<Response> {
     const starting = response.status === 502 || response.status === 503 || response.status === 504;
     const error = starting
         ? 'The server is starting up. Try again in a moment.'
+        // Our own 404s are JSON: this server doesn't know the call, because this page is newer (a release is rolling out)
+        : response.status === 404 ? 'The server is being updated. Try again in a few minutes.'
         : /^\s*</.test(text) || !text.trim()
             ? `Request failed (${response.status})`
             : text.trim().slice(0, 300);
@@ -45,16 +87,6 @@ async function readableErrors(response: Response): Promise<Response> {
 export const apiFetch = fetch;
 
 // ---- Git / File API ----
-
-export async function initWorkspace(workspaceId: string) {
-    const res = await fetch(`${API_BASE}/git/init`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ workspaceId }),
-    });
-    if (!res.ok) throw new Error((await res.json()).error);
-    return res.json();
-}
 
 export async function cloneRepository(repoUrl: string, workspaceId: string) {
     const res = await fetch(`${API_BASE}/git/clone`, {
@@ -91,7 +123,31 @@ export async function searchWorkspace(
     return res.json();
 }
 
-export async function getFileTree(workspaceId: string) {
+export interface FileTreeNode {
+    name: string;
+    path: string;
+    type: 'file' | 'directory';
+    children?: FileTreeNode[];
+}
+
+// Everything the editor page needs to open a workspace
+export interface WorkspaceStart {
+    tree: FileTreeNode[];
+    session: SessionInfo;
+}
+
+// Gets the workspace ready (first files, saved session) and returns both in one trip
+export async function enterWorkspace(workspaceId: string, name: string, sessionName: string): Promise<WorkspaceStart> {
+    const res = await fetch(`${API_BASE}/git/enter/${workspaceId}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, sessionName }),
+    });
+    if (!res.ok) throw new Error((await res.json()).error);
+    return res.json();
+}
+
+export async function getFileTree(workspaceId: string): Promise<FileTreeNode[]> {
     const res = await fetch(`${API_BASE}/git/tree/${workspaceId}`);
     if (!res.ok) throw new Error((await res.json()).error);
     return res.json();
@@ -132,18 +188,22 @@ export async function saveFile(workspaceId: string, filePath: string, content: s
     return res.json();
 }
 
-export async function createFile(workspaceId: string, filePath: string, isDirectory: boolean, content?: string) {
+// File changes answer with the tree as it is afterwards
+type TreeChange = { tree: FileTreeNode[] };
+
+// `open` also loads the new file into the live document
+export async function createFile(workspaceId: string, filePath: string, isDirectory: boolean, content?: string, open?: boolean): Promise<TreeChange> {
     const cleanPath = filePath.replace(/^\//, '');
     const res = await fetch(`${API_BASE}/git/file/${workspaceId}/${cleanPath}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ isDirectory, content }),
+        body: JSON.stringify({ isDirectory, content, open }),
     });
     if (!res.ok) throw new Error((await res.json()).error);
     return res.json();
 }
 
-export async function deleteFile(workspaceId: string, filePath: string) {
+export async function deleteFile(workspaceId: string, filePath: string): Promise<TreeChange> {
     const cleanPath = filePath.replace(/^\//, '');
     const res = await fetch(`${API_BASE}/git/file/${workspaceId}/${cleanPath}`, {
         method: 'DELETE',
@@ -152,7 +212,7 @@ export async function deleteFile(workspaceId: string, filePath: string) {
     return res.json();
 }
 
-export async function moveFile(workspaceId: string, oldPath: string, newPath: string) {
+export async function moveFile(workspaceId: string, oldPath: string, newPath: string): Promise<TreeChange> {
     const res = await fetch(`${API_BASE}/git/file/${workspaceId}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
@@ -411,12 +471,6 @@ export async function getSessions(owner?: string, roomId?: string): Promise<Sess
     return res.json();
 }
 
-export async function getSession(id: string): Promise<SessionInfo> {
-    const res = await fetch(`${API_BASE}/sessions/${id}`);
-    if (!res.ok) throw new Error((await res.json()).error);
-    return res.json();
-}
-
 export async function saveSession(id: string, data: Partial<Pick<SessionInfo, 'name' | 'openTabs' | 'activeTab' | 'settings' | 'extensions'>>): Promise<SessionInfo> {
     const res = await fetch(`${API_BASE}/sessions/${id}`, {
         method: 'PUT',
@@ -472,7 +526,8 @@ export async function deleteCustomExtension(id: string) {
 }
 
 export async function importExtensionFromUrl(url: string): Promise<ExtensionInfo> {
-    const res = await fetch(url);
+    // Someone else's server: not through the wrapper above, which would send it the user's token
+    const res = await window.fetch(url);
     if (!res.ok) throw new Error('Failed to fetch extension from URL');
     const ext = await res.json();
     return createCustomExtension(ext);
@@ -480,7 +535,7 @@ export async function importExtensionFromUrl(url: string): Promise<ExtensionInfo
 
 // ---- Directory / ZIP Upload ----
 
-export async function uploadZip(workspaceId: string, file: File): Promise<{ uploaded: number; message: string }> {
+export async function uploadZip(workspaceId: string, file: File): Promise<TreeChange & { uploaded: number; message: string }> {
     const formData = new FormData();
     formData.append('mode', 'zip');
     formData.append('file', file, file.name);
@@ -495,7 +550,7 @@ export async function uploadZip(workspaceId: string, file: File): Promise<{ uplo
     return res.json();
 }
 
-export async function uploadFolder(workspaceId: string, files: FileList): Promise<{ uploaded: number; message: string }> {
+export async function uploadFolder(workspaceId: string, files: FileList): Promise<TreeChange & { uploaded: number; message: string }> {
     const formData = new FormData();
     formData.append('mode', 'folder');
     for (let i = 0; i < files.length; i++) {

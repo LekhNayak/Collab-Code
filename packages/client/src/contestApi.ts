@@ -226,15 +226,16 @@ export const contestApi = {
 
     // Participant
     resolve: (code: string) => request<ResolveResponse>('GET', `/resolve/${encodeURIComponent(code)}`),
+    // The same, with the problems and the caller's submissions if they may see them
+    enter: (code: string) => request<ResolveResponse>('POST', '/enter', { code }),
     join: (id: string) => request<{ status?: ParticipantStatus; isOwner?: boolean }>('POST', `/${id}/join`),
-    problems: (id: string) => request<{ problems: ParticipantProblem[]; judge: { backend: string }; serverNow: string }>('GET', `/${id}/problems`),
     open: (id: string, problemId: string, language: string) => request<{ path: string; readOnly: boolean }>('POST', `/${id}/open`, { problemId, language }),
     runSamples: (id: string, problemId: string, language: string, code: string) =>
         request<RunResponse>('POST', `/${id}/run`, { problemId, language, code, mode: 'samples' }),
     runCustom: (id: string, problemId: string, language: string, code: string, stdin: string) =>
         request<RunResponse>('POST', `/${id}/run`, { problemId, language, code, mode: 'custom', stdin }),
     submit: (id: string, problemId: string, language: string, code: string) =>
-        request<{ id: string; status: SubmissionStatus; createdAt: string }>('POST', `/${id}/submit`, { problemId, language, code }),
+        request<SubmissionSummary>('POST', `/${id}/submit`, { problemId, language, code }),
     submissions: (id: string, problemId?: string) =>
         request<{ submissions: SubmissionSummary[]; serverNow: string }>('GET', `/${id}/submissions${problemId ? `?problem=${encodeURIComponent(problemId)}` : ''}`),
     submission: (id: string, submissionId: string) => request<SubmissionDetail>('GET', `/${id}/submissions/${submissionId}`),
@@ -249,6 +250,10 @@ export interface ResolveResponse {
     isGuest: boolean;
     participant: { status: ParticipantStatus; tabSwitchCount: number; blockedReason: string | null } | null;
     serverNow: string;
+    // Only from `enter`, and only for someone who may see the problems
+    problems?: ParticipantProblem[];
+    judge?: { backend: string };
+    submissions?: SubmissionSummary[];
 }
 
 export interface MonitorData {

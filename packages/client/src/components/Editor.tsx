@@ -6,6 +6,7 @@ import type { WebsocketProvider } from 'y-websocket';
 import { sendExamAlert } from '../api';
 import { MonacoBinding } from '../collab/monacoBinding';
 import { editorAriaLabel, monacoThemeFor } from '../monacoSetup';
+import CodePreview from './CodePreview';
 import EditorKeyboardHint from './EditorKeyboardHint';
 import { useTheme } from '../contexts/theme';
 
@@ -291,11 +292,7 @@ function CodeEditor({
             theme={monacoThemeFor(appTheme)}
             keepCurrentModel
             onMount={handleMount}
-            loading={
-                <div style={{ color: 'var(--text-secondary)', padding: 20, fontFamily: 'var(--font-mono)' }}>
-                    Loading editor...
-                </div>
-            }
+            loading={<CodePreview ytext={ytext} />}
             options={options}
         />
         <EditorKeyboardHint editor={mounted?.editor ?? null} />

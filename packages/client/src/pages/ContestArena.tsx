@@ -6,7 +6,7 @@ import type * as Y from 'yjs';
 import {
     ArrowLeft, Ban, CheckCircle2, Clock, Copy, Loader2, LogIn, Play, Send, Trophy, X, Lock, FlaskConical, ListChecks, Database,
 } from 'lucide-react';
-import CodeEditor from '../components/Editor';
+import LazyEditor from '../components/LazyEditor';
 import ThemeToggle from '../components/ThemeToggle';
 import Markdown from '../components/contest/Markdown';
 import Countdown from '../components/contest/Countdown';
@@ -37,11 +37,18 @@ export default function ContestArena() {
     const [joining, setJoining] = useState(false);
 
     const lastLoad = useRef(0);
-    const load = useCallback(async () => {
+    const problemsOf = useRef(''); // the contest whose problems we hold
+    // Everything the first time; afterwards the problems only when they may have changed, since most reloads are about
+    // the contest's or our own status, and everyone's come at the same moment
+    const load = useCallback(async (problemsToo = false) => {
         lastLoad.current = Date.now();
         try {
-            const next = await contestApi.resolve(code);
-            setInfo(next);
+            const next = await (problemsToo || problemsOf.current !== code ? contestApi.enter(code) : contestApi.resolve(code));
+            const held = problemsOf.current === code;
+            if (next.problems) problemsOf.current = code;
+            // Blocked or removed: the arena closes. If they're let back in it starts afresh, with everything
+            if (next.participant && next.participant.status !== 'ACTIVE') problemsOf.current = '';
+            setInfo(known => (held ? { problems: known?.problems, judge: known?.judge, submissions: known?.submissions, ...next } : next));
             setClockOffset(new Date(next.serverNow).getTime() - Date.now());
             setError('');
         } catch (err) {
@@ -61,7 +68,7 @@ export default function ContestArena() {
     // we're blocked or unblocked. Only while that isn't available (connecting, older server) poll every 15 s.
     const contestTopic = info && (info.isOwner || info.participant) ? `contest:${info.contest.id}` : null;
     const contestLive = useEventTopic(contestTopic, data => {
-        if (data?.type === 'contest') void load();
+        if (data?.type === 'contest') void load(true);
     }, reloadIfStale);
     const contestId = info?.contest.id;
     useEventTopic(info ? 'user' : null, data => {
@@ -236,6 +243,17 @@ function Fact({ label, value }: { label: string; value: string }) {
 
 type Panel = 'result' | 'custom' | 'submissions';
 
+// What the result panel needs. A just-submitted one has only this, a loaded one has more.
+type ShownSubmission = SubmissionSummary & Pick<SubmissionDetail, 'results' | 'compileOutput' | 'queuePosition'>;
+
+const newestFirst = (list: SubmissionSummary[]) => [...list].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+// A list the server read before the last verdict must not take that verdict back
+const withKnown = (list: SubmissionSummary[], known: SubmissionSummary[]) => newestFirst([
+    ...list.map(s => (s.finishedAt ? s : known.find(k => k.id === s.id && k.finishedAt) ?? s)),
+    ...known.filter(k => !list.some(s => s.id === k.id)),
+]);
+
 const languageKey = (code: string, problemIndex: string) => `contest:${code}:lang:${problemIndex}`;
 
 function storedLanguage(code: string, problemIndex: string): string | null {
@@ -252,7 +270,7 @@ function Arena({ info, offsetMs, onReload }: { info: ResolveResponse; offsetMs: 
     const user = getTokenUser();
     const readOnly = !isOwner && contest.phase === 'ENDED';
 
-    const [problems, setProblems] = useState<ParticipantProblem[]>([]);
+    const problems = info.problems ?? [];
     const [problemId, setProblemId] = useState<string | null>(null);
     const [languages, setLanguages] = useState<Record<string, string>>({});
     const [openErrors, setOpenErrors] = useState<Record<string, string>>({});
@@ -264,29 +282,28 @@ function Arena({ info, offsetMs, onReload }: { info: ResolveResponse; offsetMs: 
     const [customInput, setCustomInput] = useState('');
     const [submitting, setSubmitting] = useState(false);
     const [activeSubmissionId, setActiveSubmissionId] = useState<string | null>(null);
-    const [activeSubmission, setActiveSubmission] = useState<SubmissionDetail | null>(null);
-    const [mySubmissions, setMySubmissions] = useState<SubmissionSummary[]>([]);
+    const [activeSubmission, setActiveSubmission] = useState<ShownSubmission | null>(null);
+    const [mySubmissions, setMySubmissions] = useState<SubmissionSummary[]>(info.submissions ?? []);
+    const [loadedSubmissions, setLoadedSubmissions] = useState(info.submissions);
+    if (info.submissions !== loadedSubmissions) {
+        setLoadedSubmissions(info.submissions);
+        if (info.submissions) setMySubmissions(withKnown(info.submissions, mySubmissions));
+    }
     const [showBoard, setShowBoard] = useState(false);
     const [board, setBoard] = useState<{ hidden: boolean; rows: LeaderboardRow[]; problems: LeaderboardProblem[] } | null>(null);
 
     const collab = useCollabWorkspace(contest.code, { name: user?.username ?? 'Anonymous', id: user?.id ?? null });
     const workspaceId = `${contest.code}__${user?.id ?? ''}`;
 
-    useEffect(() => {
-        contestApi.problems(contest.id)
-            .then(data => {
-                setProblems(data.problems);
-                setProblemId(current => current ?? data.problems[0]?.id ?? null);
-            })
-            .catch(err => setPanelError(errorMessage(err)));
-    }, [contest.id]);
-
     const refreshSubmissions = useCallback(() => {
         contestApi.submissions(contest.id).then(data => setMySubmissions(data.submissions)).catch(() => {});
     }, [contest.id]);
-    useEffect(refreshSubmissions, [refreshSubmissions]);
+    const keepSubmission = useCallback((s: SubmissionSummary) => {
+        setMySubmissions(list => newestFirst([s, ...list.filter(x => x.id !== s.id)]));
+    }, []);
 
-    const problem = problems.find(p => p.id === problemId) ?? null;
+    const problem = problems.find(p => p.id === problemId) ?? problems[0] ?? null;
+    if (problem && problem.id !== problemId) setProblemId(problem.id);
     const languageId = problem
         ? languages[problem.id] ?? storedLanguage(contest.code, problem.index) ?? (contest.languages.some(l => l.id === 'python') ? 'python' : contest.languages[0]?.id)
         : null;
@@ -315,35 +332,61 @@ function Arena({ info, offsetMs, onReload }: { info: ResolveResponse; offsetMs: 
     }, [collab]);
 
     // Load the current problem's file (created from the language template the first time)
+    const opening = useMemo(() => new WeakMap<object, Set<string>>(), []);
     useEffect(() => {
         if (!collab || !problem || !language || !path) return;
         if (collab.files.has(path) || openErrors[path]) return;
+        const busy = opening.get(collab) ?? new Set<string>();
+        if (busy.has(path)) return;
+        opening.set(collab, busy.add(path));
         openCollabFile(collab, workspaceId, path, () => contestApi.open(contest.id, problem.id, language.id))
-            .catch(err => setOpenErrors(prev => ({ ...prev, [path]: errorMessage(err) })));
-    }, [collab, problem, language, path, workspaceId, contest.id, openErrors, filesVersion]);
+            .catch(err => setOpenErrors(prev => ({ ...prev, [path]: errorMessage(err) })))
+            .finally(() => busy.delete(path));
+    }, [collab, problem, language, path, workspaceId, contest.id, openErrors, filesVersion, opening]);
 
     const ytext: Y.Text | null = (path && collab?.files.get(path)) || null;
     const [openedPaths, setOpenedPaths] = useState<string[]>([]);
     if (ytext && path && !openedPaths.includes(path)) setOpenedPaths([...openedPaths, path]);
 
-    // The submission being judged. The server tells us each time it moves (claimed, a test done, finished) and
-    // we reload it then. While it waits in the queue we still look every 5 s, for its place in line. Without the
-    // events connection, fall back to asking every second as before.
+    // The submission being judged. The server tells us each time it moves (claimed, a test done, finished); the
+    // finished one comes with the message, the other steps we reload. While it waits in the queue we still look every
+    // 5 s, for its place in line. Without the events connection, fall back to asking every second.
     const activeId = useRef(activeSubmissionId);
     useEffect(() => {
         activeId.current = activeSubmissionId;
     }, [activeSubmissionId]);
     const [pokes, setPokes] = useState(0); // bumped by notifications: reload the active submission
+    const stopPolling = useRef(() => {});
+    const justSubmitted = useRef<string | null>(null);
+    const followed = useRef<string | null>(null);
+    // Kept because a verdict can arrive before the submit answer has told us its id
+    const pushed = useRef(new Map<string, SubmissionDetail>());
     const submissionsLive = useEventTopic('user', data => {
         if (data?.type !== 'submission' || data.contestId !== contest.id) return;
-        if (data.id === activeId.current) setPokes(n => n + 1);
+        if (data.submission) {
+            pushed.current.set(data.id, data.submission);
+            keepSubmission(data.submission);
+            if (data.id !== activeId.current) return;
+            stopPolling.current(); // an answer still on its way is older than this
+            setActiveSubmission(data.submission);
+        } else if (data.id === activeId.current) setPokes(n => n + 1);
         else if (data.status === 'DONE' || data.status === 'ERROR') refreshSubmissions(); // e.g. a rejudge finished
     }, () => setPokes(n => n + 1));
 
     useEffect(() => {
         if (!activeSubmissionId) return;
+        const first = justSubmitted.current === activeSubmissionId;
+        const moved = followed.current === activeSubmissionId; // still the same one: a notification brought us here
+        justSubmitted.current = null;
+        followed.current = activeSubmissionId;
+        if (first && pushed.current.has(activeSubmissionId)) return;
         let stopped = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
+        const stop = () => {
+            stopped = true;
+            clearTimeout(timer);
+        };
+        stopPolling.current = stop;
         const poll = async () => {
             try {
                 const submission = await contestApi.submission(contest.id, activeSubmissionId);
@@ -354,18 +397,17 @@ function Arena({ info, offsetMs, onReload }: { info: ResolveResponse; offsetMs: 
                 } else if (submission.status === 'RUNNING') {
                     if (!submissionsLive) timer = setTimeout(poll, 1000);
                 } else {
-                    refreshSubmissions();
+                    keepSubmission(submission);
                 }
             } catch {
                 if (!stopped) timer = setTimeout(poll, 3000);
             }
         };
-        poll();
-        return () => {
-            stopped = true;
-            clearTimeout(timer);
-        };
-    }, [activeSubmissionId, contest.id, refreshSubmissions, submissionsLive, pokes]);
+        // The verdict usually arrives by itself, a moment after "running" does: give it the time before asking
+        if (submissionsLive && (first || moved)) timer = setTimeout(poll, first ? 2000 : 400);
+        else void poll();
+        return stop;
+    }, [activeSubmissionId, contest.id, keepSubmission, submissionsLive, pokes]);
 
     // Leaderboard drawer: reloads when the server says the standings changed (polls only without that)
     const fetchBoard = useCallback(() => {
@@ -448,9 +490,10 @@ function Arena({ info, offsetMs, onReload }: { info: ResolveResponse; offsetMs: 
         setPanelError('');
         setRunResult(null);
         try {
-            const { id } = await contestApi.submit(contest.id, problem.id, language.id, currentCode());
-            setActiveSubmission(null);
-            setActiveSubmissionId(id);
+            const queued = await contestApi.submit(contest.id, problem.id, language.id, currentCode());
+            justSubmitted.current = activeId.current = queued.id;
+            setActiveSubmission(pushed.current.get(queued.id) ?? { ...queued, results: [], compileOutput: null, queuePosition: null });
+            setActiveSubmissionId(queued.id);
         } catch (err) {
             setPanelError(errorMessage(err));
         } finally {
@@ -494,7 +537,7 @@ function Arena({ info, offsetMs, onReload }: { info: ResolveResponse; offsetMs: 
                                 <button
                                     key={p.id}
                                     onClick={() => setProblemId(p.id)}
-                                    className={`px-3.5 py-2 rounded-t-lg text-sm font-semibold border-b-2 transition-colors ${p.id === problemId ? 'bg-tint-2 border-accent text-fg' : 'border-transparent text-fg-3 hover:text-fg'}`}
+                                    className={`px-3.5 py-2 rounded-t-lg text-sm font-semibold border-b-2 transition-colors ${p.id === problem?.id ? 'bg-tint-2 border-accent text-fg' : 'border-transparent text-fg-3 hover:text-fg'}`}
                                 >
                                     {p.index}
                                     {score !== undefined && <span className={`ml-1.5 text-xs ${solved ? 'text-success-text' : 'text-accent-text'}`}>{formatScore(score)}</span>}
@@ -573,7 +616,7 @@ function Arena({ info, offsetMs, onReload }: { info: ResolveResponse; offsetMs: 
 
                     <div className="flex-1 min-h-0 relative">
                         {path && (
-                            <CodeEditor
+                            <LazyEditor
                                 path={path}
                                 language={language ? monacoLanguageFor(language.id) : 'plaintext'}
                                 ytext={ytext}
@@ -780,7 +823,7 @@ function OutputBlock({ title, text, tone = 'normal' }: { title: string; text: st
 
 const timeLabel = (ms: number | null, exact: boolean) => (ms === null ? '' : `${exact ? '' : '≈'}${ms} ms`);
 
-function SubmissionView({ submission, points }: { submission: SubmissionDetail; points: number }) {
+function SubmissionView({ submission, points }: { submission: ShownSubmission; points: number }) {
     const pending = submission.status === 'QUEUED' || submission.status === 'RUNNING';
     const chips = Array.from({ length: submission.total }, (_, i) => submission.results[i] ?? null);
     return (
