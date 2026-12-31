@@ -5,7 +5,7 @@
 //   saved: path -> SavedMeta hash of the last version the server saved to disk and the database
 // The server autosaves edits, so the client never writes file contents itself.
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import * as Y from 'yjs';
 import { WebsocketProvider } from 'y-websocket';
 import { stopPresenceEcho } from './presenceEcho';
@@ -185,6 +185,16 @@ export async function openCollabFile(
         throw err;
     }
     await arrival.promise;
+}
+
+// A file's shared text, or null until the document has it. React looks again right after it starts listening, so a file
+// that arrives between drawing the page and listening isn't missed.
+export function useFileText(ws: CollabWorkspace | null, path: string): Y.Text | null {
+    const listen = useCallback((changed: () => void) => {
+        ws?.files.observe(changed);
+        return () => ws?.files.unobserve(changed);
+    }, [ws]);
+    return useSyncExternalStore(listen, () => (path && ws?.files.get(path)) || null);
 }
 
 // How many people are in the workspace right now. A person with two tabs open counts once.

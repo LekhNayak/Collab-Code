@@ -14,6 +14,7 @@ interface CodeEditorProps {
     path: string;                  // active file
     language: string;
     ytext: Y.Text | null;          // the active file's shared text; null while it is loading
+    preview?: string;              // its beginning, when that is here before the shared text
     openPaths: string[];           // models are kept for open tabs and disposed when a tab closes
     awareness: WebsocketProvider['awareness'] | null;
     roomId?: string;
@@ -38,6 +39,7 @@ function CodeEditor({
     path,
     language,
     ytext,
+    preview,
     openPaths,
     awareness,
     roomId,
@@ -51,6 +53,7 @@ function CodeEditor({
     const editorRef = useRef<Monaco.editor.IStandaloneCodeEditor | null>(null);
     const monacoRef = useRef<typeof Monaco | null>(null);
     const [ready, setReady] = useState(false);
+    const [shown, setShown] = useState(false); // a file is in the editor: until then its beginning covers the empty editor
     // The mounted editor, for the keyboard hint (refs can't be read while rendering)
     const [mounted, setMounted] = useState<{ editor: Monaco.editor.IStandaloneCodeEditor } | null>(null);
     const models = useRef(new Map<string, OpenModel>());
@@ -257,6 +260,9 @@ function CodeEditor({
         const placeholder = editor.getModel();
         editor.setModel(null);
         placeholder?.dispose();
+        editor.onDidChangeModel(e => {
+            if (e.newModelUrl) setShown(true);
+        });
         setReady(true);
         setMounted({ editor });
     };
@@ -292,9 +298,14 @@ function CodeEditor({
             theme={monacoThemeFor(appTheme)}
             keepCurrentModel
             onMount={handleMount}
-            loading={<CodePreview ytext={ytext} />}
+            loading={null}
             options={options}
         />
+        {!shown && (
+            <div className="absolute inset-0 z-[1]" style={{ background: 'var(--bg-primary)' }}>
+                <CodePreview ytext={ytext} early={preview} />
+            </div>
+        )}
         <EditorKeyboardHint editor={mounted?.editor ?? null} />
         </div>
     );

@@ -1,6 +1,6 @@
 # Architecture
 
-[Back to the README](../README.md), which has the system, saving, judging and roles diagrams.
+[Back to the README](../README.md), which has the system, saving, judging and roles diagrams. New to the project? Start with [System design](system-design.md).
 
 - [Workspaces](#workspaces)
 - [Editing and saving](#editing-and-saving)
@@ -58,16 +58,16 @@ The document server (`collab/yws.ts`, a trimmed copy of y-websocket's server) se
 
 ## Round trips
 
-The server answers in milliseconds, but each trip between the browser and the server costs the distance between them. What matters is how many trips have to wait for one another. For the measured numbers, see [Where to host](deployment.md#where-to-host). What the project does about it:
+The server answers in milliseconds, but each trip between the browser and the server costs the distance between them. What matters is how many trips have to wait for one another. [System design](system-design.md) explains this from the start, with the measured numbers. What the project does about it, in short:
 
 - Calls that need no CORS preflight, so no permission trip comes first ([API](api.md#how-the-web-client-sends-its-calls)).
-- One call to enter a room, exam workspace or contest. It returns everything the page needs: the file tree, the session, and for contests the problems and submissions.
+- One call to enter a room, exam workspace or contest. It returns everything the page needs: the file tree, the session and the beginning of the file that was open, and for contests the problems and submissions. A WebSocket takes about three trips more than a request to connect, so nothing a person waits to *see* should come over one first.
 - Independent database queries run side by side.
 - The document and the files likely to be shown come with the WebSocket connection of a page that is opening a workspace: small files (up to 128 KB in total and 50 files) and the saved tabs. Not in the first three minutes after the server starts, because people who were in a room are still coming back with what they typed.
 - `startPage.ts` makes a page's first calls while its code is still loading, and opens the document's connection too. The pages people come from (the room list, contests, taking an exam) download the editor in the background.
 - A file change answers with the new file tree, so the explorer doesn't ask again.
 - A contest verdict is pushed with its details, instead of the page asking for it.
-- While Monaco loads, the beginning of the file is shown as text (`components/CodePreview.tsx`).
+- While Monaco loads, the beginning of the file is shown as text (`components/CodePreview.tsx`). The editor is created underneath it, during the wait for the document.
 
 Before adding a request to a page, check whether an existing answer can carry the data.
 
@@ -142,7 +142,7 @@ packages/
 │   │       ├── execution/          Runner hub, the terminal's run socket, Wandbox batch harness, multi-file runs
 │   │       ├── search.ts           Workspace search
 │   │       ├── sessionService.ts   IDE sessions
-│   │       ├── enterWorkspace.ts   Tree and session for entering a workspace
+│   │       ├── enterWorkspace.ts   Tree, session and first file for entering a workspace
 │   │       ├── extensionRegistry.ts
 │   │       └── contest/            Judge, verdicts, leaderboard, SQL runner, test upload
 │   └── prisma/schema.prisma

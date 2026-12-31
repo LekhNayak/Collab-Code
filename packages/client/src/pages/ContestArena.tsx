@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useVisibleInterval } from '../hooks/useVisibleInterval';
 import { useEventTopic } from '../events';
 import { useNavigate, useParams } from 'react-router-dom';
-import type * as Y from 'yjs';
 import {
     ArrowLeft, Ban, CheckCircle2, Clock, Copy, Loader2, LogIn, Play, Send, Trophy, X, Lock, FlaskConical, ListChecks, Database,
 } from 'lucide-react';
@@ -14,7 +13,7 @@ import Leaderboard from '../components/contest/Leaderboard';
 import VerdictBadge from '../components/contest/VerdictBadge';
 import ResultTable from '../components/contest/ResultTable';
 import ProctoringOverlay from '../components/ProctoringOverlay';
-import { useCollabWorkspace, openCollabFile } from '../collab/useCollabWorkspace';
+import { useCollabWorkspace, useFileText, openCollabFile } from '../collab/useCollabWorkspace';
 import { useProctoring } from '../hooks/useProctoring';
 import { getTokenUser } from '../auth';
 import { recordRecent } from '../recent';
@@ -344,7 +343,7 @@ function Arena({ info, offsetMs, onReload }: { info: ResolveResponse; offsetMs: 
             .finally(() => busy.delete(path));
     }, [collab, problem, language, path, workspaceId, contest.id, openErrors, filesVersion, opening]);
 
-    const ytext: Y.Text | null = (path && collab?.files.get(path)) || null;
+    const ytext = useFileText(collab, path);
     const [openedPaths, setOpenedPaths] = useState<string[]>([]);
     if (ytext && path && !openedPaths.includes(path)) setOpenedPaths([...openedPaths, path]);
 

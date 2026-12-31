@@ -134,6 +134,8 @@ export interface FileTreeNode {
 export interface WorkspaceStart {
     tree: FileTreeNode[];
     session: SessionInfo;
+    /** The beginning of the file to show first, for until the shared document has arrived */
+    preview?: { path: string; text: string };
 }
 
 // Gets the workspace ready (first files, saved session) and returns both in one trip

@@ -235,6 +235,7 @@ Open http://localhost:5173 and register an account. Code runs on Wandbox until y
 
 | Guide | What's in it |
 |---|---|
+| [System design](docs/system-design.md) | **Start here to understand the project.** How everything works and why it is fast, from the beginning: round trips, CORS, Yjs, every call, every decision |
 | [Setup](docs/setup.md) | Environment variables, database, scripts, making someone an admin |
 | [Deployment](docs/deployment.md) | Vercel and Render, step by step |
 | [Architecture](docs/architecture.md) | Saving and durability in detail, workspaces, project structure |

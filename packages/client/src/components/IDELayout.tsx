@@ -49,13 +49,13 @@ import CommentsPanel from './CommentsPanel';
 import { useRoomAccess } from '../collab/useRoomAccess';
 import { ROLE_LABEL, defaultSessionName } from '../roomApi';
 import { useDialog } from '../contexts/dialog';
-import { useCollabWorkspace, useDirtyPaths, useOnlineCount, useTreeChanges, openCollabFile } from '../collab/useCollabWorkspace';
+import { useCollabWorkspace, useDirtyPaths, useFileText, useOnlineCount, useTreeChanges, openCollabFile } from '../collab/useCollabWorkspace';
 import { getTokenUser } from '../auth';
 import { recordRecent } from '../recent';
 import { useProctoring } from '../hooks/useProctoring';
 import { useToast } from '../contexts/toast';
 import ProctoringOverlay from './ProctoringOverlay';
-import { getFileTree, enterWorkspace, readFile, flushWorkspace, createFile as apiCreateFile, moveFile as apiMoveFile, deleteFile as apiDeleteFile, saveSession, uploadZip, uploadFolder, joinExam, downloadWorkspace, resolveExamRoom, sendTabSwitch, sendFullscreenExit, sendExamAlert, getMyExamSession, type SessionInfo, type FileTreeNode, type ExamRoom } from '../api';
+import { getFileTree, enterWorkspace, readFile, flushWorkspace, createFile as apiCreateFile, moveFile as apiMoveFile, deleteFile as apiDeleteFile, saveSession, uploadZip, uploadFolder, joinExam, downloadWorkspace, resolveExamRoom, sendTabSwitch, sendFullscreenExit, sendExamAlert, getMyExamSession, type SessionInfo, type FileTreeNode, type WorkspaceStart, type ExamRoom } from '../api';
 import '../ide.css';
 
 type SidebarPanel = 'explorer' | 'search' | 'git' | 'users' | 'comments' | 'extensions';
@@ -198,6 +198,9 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
     const sessionSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
     // The open and active tabs the server already has
     const savedTabs = useRef('');
+
+    // The beginning of the first file, shown until the shared document brings the file itself
+    const [preview, setPreview] = useState<WorkspaceStart['preview']>();
 
     // Files that couldn't be opened (binary, too large, missing...), shown in place of the editor
     const [openErrors, setOpenErrors] = useState<Record<string, string>>({});
@@ -414,12 +417,13 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
             setLoading(true);
             setError('');
             try {
-                const { tree, session } = await (joinedWorkspace ?? enterWorkspace(workspaceId, username, defaultSessionName()));
+                const { tree, session, preview } = await (joinedWorkspace ?? enterWorkspace(workspaceId, username, defaultSessionName()));
                 if (cancelled) return;
                 setFiles(toFileNodes(tree));
                 applyThemeFromSession(session);
                 savedTabs.current = JSON.stringify([session.openTabs ?? [], session.activeTab ?? '']);
                 setSessionData(session);
+                setPreview(preview);
 
                 // Restore previously open tabs; their contents stream in through the shared doc
                 if (session.openTabs && session.openTabs.length > 0) {
@@ -864,7 +868,9 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
         : activePanel === 'comments' ? 'Comments'
         : 'Extensions';
 
-    const activeYText = (activeTab && collab?.files.get(activeTab)) || null;
+    const activeYText = useFileText(collab, activeTab);
+    if (activeYText && preview) setPreview(undefined); // the file is here: its older beginning must never show again
+    const previewText = preview?.path === activeTab ? preview.text : undefined;
     const activeLanguage = tabs.find((t) => t.path === activeTab)?.language || 'plaintext';
 
     const tabPaths = useMemo(() => tabs.map(t => t.path), [tabs]);
@@ -1291,8 +1297,9 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
                                     onCursorChange={handleCursorChange}
                                     onAlert={setEditorAlert}
                                     reveal={reveal}
+                                    preview={previewText}
                                 />
-                                {!activeYText && (
+                                {!activeYText && (openErrors[activeTab] || previewText === undefined) && (
                                     <div className={`editor-status-overlay${openErrors[activeTab] ? ' error' : ''}`}>
                                         {openErrors[activeTab] ?? 'Opening file…'}
                                     </div>

@@ -1,18 +1,16 @@
-import { lazy, Suspense, useState, type ComponentProps } from 'react';
+import { lazy, Suspense, type ComponentProps } from 'react';
 import type Editor from './Editor';
 import CodePreview from './CodePreview';
 import { startEditor } from './startEditor';
 
 const CodeEditor = lazy(startEditor);
 
-// The code editor, for pages that must not wait for Monaco (several MB). The file's text shows as soon as it arrives;
-// the editor then starts and takes its place, and stays for every file after that.
+// The code editor, for pages that must not wait for Monaco (several MB): what the page has to show is painted first, then
+// the editor starts. Until it shows the file itself, the beginning of the file stands in for it.
 export default function LazyEditor(props: ComponentProps<typeof Editor>) {
-    const [started, setStarted] = useState(false);
-    if (props.ytext && !started) setStarted(true);
     return (
-        <Suspense fallback={<CodePreview ytext={props.ytext} />}>
-            {started ? <CodeEditor {...props} /> : <CodePreview ytext={null} />}
+        <Suspense fallback={<CodePreview ytext={props.ytext} early={props.preview} />}>
+            <CodeEditor {...props} />
         </Suspense>
     );
 }
