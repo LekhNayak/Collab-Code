@@ -26,7 +26,7 @@ Decisions that stay: no Oracle Cloud; Go only for the code runner (the API and r
 
 ### Phase 0: safety net
 
-- **Tests.** A vitest and supertest suite against a local Postgres. It now has 152 tests in 13 files, covering the risky parts: WebSocket access, saving, rooms, exams, contests, the judge, execution, files and Git. See [Testing](testing.md).
+- **Tests.** A vitest and supertest suite against a local Postgres. It now has 157 tests in 14 files, covering the risky parts: WebSocket access, saving, rooms, exams, contests, the judge, execution, files and Git. See [Testing](testing.md).
 - **Local Postgres** in `docker-compose.yml`, so local development no longer shares the production judge queue.
 - **`/internal/metrics`** (token-protected): event-loop lag, memory, sockets by kind, database queries per minute, runs by backend, save times, connected runners.
 - **Manual UI checklist** in [Testing](testing.md), extended in every phase.
@@ -147,32 +147,34 @@ Why it's heavier:
 
 The earlier phases made the server fast; this one is about the distance to it. Opening a room made 19 requests, most of them waiting for the one before, and a contest verdict took 4 seconds for a query that is judged in 10 ms. Now one request enters a room, exam workspace or contest with everything the page needs, the document and the likely files come with the WebSocket, and verdicts are pushed with their details. The full list is in [Architecture: Round trips](architecture.md#round-trips).
 
-Measured on the **live site** on 31 December 2026, in Chrome on a laptop in India (medians of 2 to 4 runs, in milliseconds). "Before" is the previous page against the same server:
+Measured on the **live site** on 31 December 2026, in Chrome on a laptop in India (medians of 2 to 8 runs, in milliseconds). There were two releases that day; "Before" is the page before both, against the same server:
 
-| | Before | After |
-|---|--:|--:|
-| Open a room by its link: the code can be read | 3,332 | 1,153 |
-| Open a room by its link: the editor can be typed in | 3,332 | 1,584 |
-| Open a room from the room list: read | 2,774 | 1,040 |
-| Open a room from the room list: type | 2,774 | 1,479 |
-| Reload a room: read | 2,367 | 1,088 |
-| Reload a room: type | 2,367 | 1,525 |
-| A first visit ever, by link: read | | 1,319 |
-| Open another file | 613 | 33 |
-| Create a file | 1,547 | 348 |
-| Requests to open a room | 20 | 4 |
+| | Before | First release | Second release |
+|---|--:|--:|--:|
+| Open a room by its link: the code can be read | 3,332 | 1,152 | 617 |
+| Open a room by its link: the editor can be typed in | 3,332 | 1,669 | 1,273 |
+| Open a room from the room list: read | 2,774 | 1,082 | 416 |
+| Open a room from the room list: type | 2,774 | 1,587 | 1,098 |
+| Reload a room: read | 2,367 | 1,084 | 395 |
+| Reload a room: type | 2,367 | 1,480 | 1,071 |
+| A first visit ever, by link: read | | 1,319 | 806 |
+| Open another file | 613 | 47 | 47 |
+| Create a file | 1,547 | 365 | 354 |
+| Requests to open a room | 20 | 4 | 4 |
 
-The prediction, made on one laptop with the distances simulated, was 400 ms for reading. It had missed that a WebSocket takes about 700 ms longer to connect than a request on the live site. With that delay added, the simulation matches the live site closely ([System design, "The numbers"](system-design.md#14-the-numbers)).
+The prediction for the first release, made on one laptop with the distances simulated, was 400 ms for reading. It had missed that a WebSocket takes about 700 ms longer to connect than a request on the live site.
 
-Three changes followed from it: the beginning of the open file now comes with the join answer, the editor is created while the document is still on its way, and creating a room takes 2 trips to the database instead of 10. In the corrected simulation, reading after a reload goes from 1.09 s to 0.42 s, and typing from 1.50 s to 1.11 s. Contests were not measured on the live site.
+Three changes followed from that, and they are the second release: the beginning of the open file now comes with the join answer, the editor is created while the document is still on its way, and creating a room takes 2 trips to the database instead of 10. The corrected simulation predicted 420 ms for reading after a reload, and the live site shows 395 ([System design, "The numbers"](system-design.md#14-the-numbers)). Contests were not measured on the live site.
 
 What was in the way, besides the number of requests: Prisma's `updateMany` is three trips to the database (`BEGIN` and `COMMIT` are one each), and a connection's first use of a query is two, so what remains is mostly the distance between the API and the database. And with the network out of the way, starting Monaco held the page up for half a second at the moment the code arrived, so it now starts after the text is on screen.
 
 Two old bugs that could lose typing came up on the way and are fixed, each with tests that failed first: someone reconnecting with unsaved typing after a save they never heard about, when the file had been opened again meanwhile; and a deploy, where the new server trusted its older copy of a file over what the previous one was still saving.
 
+A third problem showed while measuring during a deploy: creating a file in the minute when two servers run ended in "Not connected to this workspace yet". The whole room now moves to the new server together ([System design, "One room, two servers"](system-design.md#711-one-room-two-servers)). The same section describes what is left of it: someone who reloads or reconnects in that minute can still lose typing.
+
 ## How it was checked
 
-- **Server:** 152 automated tests against Postgres, run on every push (CI).
+- **Server:** 157 automated tests against Postgres, run on every push (CI).
 - **Runner:** Go tests on Linux as root, in CI and locally, with cgroups, without cgroups, and in plain mode. They cover limits, signals, isolation, streaming, typing and cancelling.
 - **End to end:** the real server and the real runner container, 29 checks:
   - all 9 languages

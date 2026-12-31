@@ -8,7 +8,7 @@ This is not a list of features. It opens the system up and shows how the parts w
 - **Every experiment was run** before it was written down. The boxes called *See it yourself* let you repeat them.
 - Code is shortened where a line would only distract. Each piece links to the real file.
 
-**If you have ten minutes**, read [1](#1-the-map), [4](#4-opening-a-room-millisecond-by-millisecond) and [7](#7-ten-bugs-that-shaped-the-design). The bugs teach the most.
+**If you have ten minutes**, read [1](#1-the-map), [4](#4-opening-a-room-millisecond-by-millisecond) and [7](#7-eleven-bugs-that-shaped-the-design). The bugs teach the most.
 
 ## Contents
 
@@ -20,7 +20,7 @@ This is not a list of features. It opens the system up and shows how the parts w
 | | 4 | [Opening a room, millisecond by millisecond](#4-opening-a-room-millisecond-by-millisecond) |
 | | 5 | [Yjs from the inside](#5-yjs-from-the-inside) |
 | | 6 | [Saving: the algorithm](#6-saving-the-algorithm) |
-| | 7 | [Ten bugs that shaped the design](#7-ten-bugs-that-shaped-the-design) |
+| | 7 | [Eleven bugs that shaped the design](#7-eleven-bugs-that-shaped-the-design) |
 | | 8 | [Postgres: queue, referee and scoreboard](#8-postgres-queue-referee-and-scoreboard) |
 | | 9 | [Running strangers' programs](#9-running-strangers-programs) |
 | | 10 | [Live updates](#10-live-updates) |
@@ -522,12 +522,12 @@ sequenceDiagram
     S->>D: the session (one trip)
     Note over S: at the same time: read the file tree from disk
     S-->>P: role, members, tree, session, first 100 lines
-    Note over P: about 420 ms: YOU CAN READ.<br/>Only after it's drawn: start Monaco
+    Note over P: about 400 ms: YOU CAN READ.<br/>Only after it's drawn: start Monaco
     S-->>P: WebSocket is open: document, files, "up to date"
-    Note over P: about 1,100 ms: YOU CAN TYPE
+    Note over P: about 1,070 ms: YOU CAN TYPE
 ```
 
-(Times simulated, for a reload.)
+(Times from the live site, for a reload.)
 
 **In the page**
 
@@ -560,7 +560,7 @@ sequenceDiagram
 
 In the version before this one, the text came over the WebSocket. It looked perfect: one connection, everything on it. Our simulation said you'd read your code after 0.4 seconds. On the live site it took **1.1**.
 
-Look at the table in [2.2](#22-what-happens-before-the-first-byte) again. A WebSocket needs a second just to open. A request needs a third of that. So the text now travels with the faster messenger, and the WebSocket brings what only it can bring: the live document.
+Look at the table in [2.2](#22-what-happens-before-the-first-byte) again. A WebSocket needs a second just to open. A request needs a third of that. So the text now travels with the faster messenger, and the WebSocket brings what only it can bring: the live document. On the live site you now read after **0.4** seconds.
 
 ### 4.4 The other actions, before and now
 
@@ -570,7 +570,7 @@ The same thinking, applied to everything else a person can do:
 |---|---|---|---|
 | **Create a room** | Three calls one after another (room, session, the whole list again), ten database trips | One call, two database trips | The answer contains what the page needs next, and [3.5](#35-what-a-question-to-the-database-costs) |
 | **Ask to join** | | One call. You get *nothing* but "please wait": no files, no names. Then a WebSocket tells you the moment you're let in | Being told, instead of asking again and again |
-| **Open another file** | Permission trip, call, then the text over the WebSocket: 0.61 s | Nothing goes over the network: 0.03 s | It was sent before you asked ([6.7](#67-sending-files-nobody-asked-for-yet)) |
+| **Open another file** | Permission trip, call, then the text over the WebSocket: 0.61 s | Nothing goes over the network: 0.05 s | It was sent before you asked ([6.7](#67-sending-files-nobody-asked-for-yet)) |
 | **Create a file** | Create it, get the file list again, open it, each with a permission trip: 1.55 s | One call: 0.35 s | The answer has the new list, and the server has already put the file into the live document |
 | **Save** (Ctrl+S) | Permission trip and call | One call. It contains no text, because the server has it already | [2.4](#24-how-we-avoid-the-extra-trip) |
 | **Run Python or JavaScript** | A place in the queue of a shared service | Your own browser, at once | [9.9](#99-in-your-own-browser) |
@@ -585,7 +585,7 @@ The same thinking, applied to everything else a person can do:
 
 ## 5. Yjs from the inside
 
-Most explanations of Yjs stop at "it merges edits". This chapter shows how, down to the bytes. It pays off, because every hard bug in [chapter 7](#7-ten-bugs-that-shaped-the-design) comes from something in here.
+Most explanations of Yjs stop at "it merges edits". This chapter shows how, down to the bytes. It pays off, because every hard bug in [chapter 7](#7-eleven-bugs-that-shaped-the-design) comes from something in here.
 
 ### 5.1 The problem in one example
 
@@ -928,7 +928,7 @@ A page that opens a room says so with `open=1`. The server then sends all of thi
 00 01 02 00 00      step 2: "you're missing nothing". Your page now knows it is complete
 ```
 
-That's why another file opens in 0.03 seconds. It was there before you clicked.
+That's why another file opens in 0.05 seconds. It was there before you clicked.
 
 There's one exception, and we saw it by accident while preparing this page: right after starting the server, the message with the files was missing. That's correct. For its first three minutes, the server loads files only when somebody asks, because people are coming back with older copies, and [5.8](#58-maps-are-different-and-thats-where-the-danger-is) is easiest to avoid when there's nothing to collide with.
 
@@ -967,7 +967,7 @@ After three minutes the old server is certainly gone, and the checking stops.
 
 ---
 
-## 7. Ten bugs that shaped the design
+## 7. Eleven bugs that shaped the design
 
 Most of the code in chapter 6 looks strange until you know what happened without it. These are the real ones: what we saw, what was going on, and what we learned.
 
@@ -1102,7 +1102,64 @@ Before the last big release, we simulated the distance on one laptop: 260 ms for
 
 Our simulation treated a WebSocket like any request. In reality, opening one costs about three more trips ([2.2](#22-what-happens-before-the-first-byte)). We measured a WebSocket that never touches our database, to be sure that it wasn't our own code. Then we added the missing 700 ms to the simulation and ran the *already released* version again. It now showed 1.09 seconds, and the live site had shown 1.09. Only then did we trust it to judge the next idea.
 
+That trust was earned. For the next release it said 0.42 seconds, and the live site shows 0.40 ([14.2](#142-was-the-prediction-right)).
+
 **What we learned.** A simulation knows only what you tell it. Before you use it to predict the future, make it predict the past.
+
+### 7.11 One room, two servers
+
+**What we saw.** We were measuring the live site at the very moment a release went out. The test page created a file. Instead of the editor it got "Not connected to this workspace yet". It had been connected the whole time.
+
+**What was going on.** A page has two lines to our server. For one minute in every release, they end at two different computers:
+
+```
+                  requests               ┌──────────────┐
+              ┌────────────────────────► │  new server  │  "create new.py"  → done, saved
+ Asha's page ─┤                          └──────────────┘  "open it for me" → "you aren't connected"
+              │   WebSocket, still open  ┌──────────────┐
+              └────────────────────────► │  old server  │  has her live document,
+                                         └──────────────┘  and has never heard of new.py
+```
+
+Requests go to the new server from the first second. An open WebSocket can't be handed over, so it stays where it is until Render stops the old server, 60 seconds later. The new server told the truth: "you aren't connected *to me*".
+
+**The first idea** was two lines long: when the server says that, hang up and connect again. The new connection reaches the new server, and unsaved typing comes along, because it's in the browser's copy of the document ([5.5](#55-what-do-you-have-in-a-few-bytes)).
+
+For one person, that's all it takes. Then we tried it with two. Asha moves, Ravi stays, and they take turns typing in the same file, five lines each:
+
+```
+Asha's lines at the end:   none
+Ravi's lines at the end:   all five, and four of them twice
+```
+
+Each server saves the file every few seconds, and each finds a version in the database that it can't explain. The new one waits up to 20 seconds for the people whose edits it's missing ([6.5](#65-who-is-newer)), but Ravi isn't coming yet. So it takes the saved version, and Asha's lines are gone. When he does come over, his browser brings letters that the new server has already copied from the database, under its own name. To Yjs, those are different letters ([5.2](#52-every-letter-is-an-object-with-a-name)). So they stay, twice.
+
+Our two-line fix would have turned a harmless message into lost work.
+
+**The fix** ([`openCollabFile.ts`](../packages/client/src/collab/openCollabFile.ts)): *the whole room moves together.* Before Asha's page hangs up, it leaves a mark in the shared document:
+
+```ts
+doc.getMap('meta').set('moved', Date.now()); // the old server passes it on to everyone in the room
+reconnect(provider);                         // the new connection reaches the new server
+```
+
+The old server does what it does with every change: it passes it on. All other pages listen for the mark and follow:
+
+```ts
+if (keysChanged.has('moved') && !local && provider.synced) reconnect(provider);
+```
+
+Each condition has a reason:
+
+- `'moved'`: the same small map carries other announcements too, such as "the list of files has changed". (Every page loads that list again when the map changes. So the others also see the new file.)
+- `!local`: whoever leaves the mark must not react to it. Their page would hang up *before* the mark is on its way, and nobody else would hear of it.
+- `provider.synced`: the mark stays in the document. Whoever joins later gets it along with everything else, and for them it's history, not news.
+
+There was a second trap. If Ravi reloads his page in that minute, he's on the new server already. Then the room *is* open there, and the new server would answer Asha: "done, it's open". It is, but the text goes to Ravi, and Asha waits for something that never comes. So in its first three minutes, the server also checks that **the person who asks** is connected to it.
+
+**What's left.** The same split can happen without a new file. Someone's Wi-Fi drops in that minute, or they reload, and they come back on the new server while the others are still typing on the old one. If that goes on for more than 20 seconds in the same file, one side's typing is lost, just like above. We tried both, and it isn't fixed yet ([17](#17-what-is-still-slow-and-what-comes-next)).
+
+**What we learned.** "Are you connected?" is the wrong question. It has to be: connected *to whom*? And in an app made for several people, a fix that works for one proves very little.
 
 ---
 
@@ -1601,7 +1658,7 @@ Because the key contains the *body*, the room page must make exactly the same ca
 
 ### 11.4 The text before the editor
 
-In the order in which you see it (simulated, for a reload):
+In the order in which you see it. These steps are simulated, for a reload; on the live site you can read after 0.40 s and type after 1.07 s:
 
 ```
 0.42 s   the join answer arrives with the first 100 lines
@@ -1812,13 +1869,15 @@ After all of this the server was fast, and the site still felt slow. That was th
 
 The live site was faster, but less than we had predicted ([7.10](#710-the-simulation-that-was-too-good)). Looking for the reason led to five more changes:
 
-| What we found | Change | Effect (simulated) |
+| What we found | Change | Effect |
 |---|---|---|
-| A WebSocket takes 1 s to connect, and your code came over it | The beginning of your file comes with the join answer | Reading after a reload: 1.09 → 0.42 s |
-| The editor was created only when the document arrived | It is created during the wait | Typing after a reload: 1.50 → 1.11 s |
-| Creating a room made 10 trips to the database | One SQL statement, plus one for the session | 0.4 s less on the live site (calculated: 8 trips of 50 ms) |
+| A WebSocket takes 1 s to connect, and your code came over it | The beginning of your file comes with the join answer | Reading after a reload, live: 1.08 → 0.40 s |
+| The editor was created only when the document arrived | It is created during the wait | Typing after a reload, live: 1.48 → 1.07 s |
+| Creating a room made 10 trips to the database | One SQL statement, plus one for the session | Live, it takes 0.52 s now. That is about 0.4 s less than before (calculated: 8 trips of 50 ms) |
 | A room opened in a background tab started its editor only when you looked at it. We wait until the text has been drawn, and a hidden tab is never drawn | A time limit: after 0.2 s it starts anyway | The editor is ready when you switch to the tab |
 | A file that arrived in the tiny moment between drawing the page and listening for changes could be missed | React's `useSyncExternalStore`, which looks again right after it starts listening | The file always shows. We found this one by reading the code, not by measuring |
+
+Measuring the second release brought up one more. Creating a file in the minute after a release ended in an error, because the page was still connected to the previous server. Now the whole room moves to the new one together ([7.11](#711-one-room-two-servers)).
 
 ---
 
@@ -1826,44 +1885,53 @@ The live site was faster, but less than we had predicted ([7.10](#710-the-simula
 
 ### 14.1 On the live site
 
-Measured on 31 December 2026, in Chrome on a laptop in India, against the real server. "Before" is the previous version of the page. "Now" is the release of that day.
+Measured on 31 December 2026, in Chrome on a laptop in India, against the real server. There were two releases that day. The first one saved trips ([phase 8](#phase-8-distance)). The second one came from measuring the first ([chapter 13](#after-measuring-the-live-site)).
 
-| | Before | Now | |
-|---|--:|--:|--:|
-| Open a room by its link: you can read your code | 3.33 s | **1.15 s** | 2.9× |
-| Open a room by its link: you can type | 3.33 s | **1.58 s** | 2.1× |
-| Open a room from the list: read | 2.77 s | **1.04 s** | 2.7× |
-| Open a room from the list: type | 2.77 s | **1.48 s** | 1.9× |
-| Reload a room: read | 2.37 s | **1.09 s** | 2.2× |
-| Reload a room: type | 2.37 s | **1.53 s** | 1.6× |
-| Open another file | 0.61 s | **0.03 s** | 18× |
-| Create a file | 1.55 s | **0.35 s** | 4.4× |
-| First visit ever, by a link: read | | **1.32 s** | |
-| Requests to open a room | 20 | **4** | |
+| | Before | First release | Now | Before → now |
+|---|--:|--:|--:|--:|
+| Open a room by its link: you can read your code | 3.33 s | 1.15 s | **0.62 s** | 5.4× |
+| Open a room by its link: you can type | 3.33 s | 1.67 s | **1.27 s** | 2.6× |
+| Open a room from the list: read | 2.77 s | 1.08 s | **0.42 s** | 6.7× |
+| Open a room from the list: type | 2.77 s | 1.59 s | **1.10 s** | 2.5× |
+| Reload a room: read | 2.37 s | 1.08 s | **0.40 s** | 6.0× |
+| Reload a room: type | 2.37 s | 1.48 s | **1.07 s** | 2.2× |
+| Open another file | 0.61 s | 0.05 s | **0.05 s** | 13× |
+| Create a file | 1.55 s | 0.37 s | **0.35 s** | 4.4× |
+| First visit ever, by a link: read | | 1.32 s | **0.81 s** | |
+| First visit ever, by a link: type | | 1.84 s | **1.49 s** | |
+| Requests to open a room | 20 | 4 | **4** | |
 
-- Each number is the middle one of 2 to 4 runs (the median), old and new in turns, so that a busy moment hits both.
-- "Before" ran against *today's* server, which is faster too, and its files came from the same laptop. The real "before" was a little slower.
+- Each number is the middle one of 2 to 8 runs (the median). "First release" and "Now" ran in turns in the afternoon, so that a busy moment hits both. "Before" ran the same way in the morning, in turns with the first release.
+- A first visit varies the most, from 0.68 to 1.56 s for reading, because everything has to be downloaded. Its "First release" numbers are from the morning.
+- "Before" and "First release" ran against a newer server than they had in real life, and their files came from the same laptop. In reality they were a little slower.
 - All of this is with the server awake. After 15 quiet minutes it sleeps, and the first answer takes 12.4 s, up to a minute ([15.4](#154-things-we-took-back-out)).
 - Contests weren't measured live. That needs a real account and a contest in the live database.
 
-### 14.2 With the newest changes
+### 14.2 Was the prediction right?
 
-The live measurement led to more changes ([end of chapter 13](#after-measuring-the-live-site)). These numbers are **simulated**, with the delays of the live site. The first two columns show how closely the simulation follows the live site:
+Before the second release went live, we simulated it, with the delays we had measured on the live site. This is what the simulation said, and what the live site then showed:
 
-| | Live, 31 December | The same version, simulated | **With the newest changes, simulated** |
-|---|--:|--:|--:|
-| Reload a room: read | 1.09 s | 1.09 s | **0.42 s** |
-| Reload a room: type | 1.53 s | 1.50 s | **1.11 s** |
-| Open by link: read | 1.15 s | 1.21 s | **0.54 s** |
-| Open by link: type | 1.58 s | 1.72 s | **1.28 s** |
-| Open from the list: read | 1.04 s | 1.09 s | **0.46 s** |
-| Open from the list: type | 1.48 s | 1.60 s | **1.18 s** |
-| First visit ever, by a link: read | 1.32 s | 1.34 s | **0.74 s** |
-| Open another file | 0.03 s | 0.05 s | 0.05 s |
-| Create a file | 0.35 s | 0.45 s | 0.41 s |
-| Contest: read the problem | | 0.75 s | 0.84 s |
-| Contest: type in the editor | | 1.80 s | **1.41 s** |
-| Contest: submit to verdict (SQL, 5 tests) | | 1.33 s | 1.02 s |
+| | Simulated | Live |
+|---|--:|--:|
+| Reload a room: read | 0.42 s | 0.40 s |
+| Reload a room: type | 1.11 s | 1.07 s |
+| Open by link: read | 0.54 s | 0.62 s |
+| Open by link: type | 1.28 s | 1.27 s |
+| Open from the list: read | 0.46 s | 0.42 s |
+| Open from the list: type | 1.18 s | 1.10 s |
+| First visit ever, by a link: read | 0.74 s | 0.81 s |
+| Open another file | 0.05 s | 0.05 s |
+| Create a file | 0.41 s | 0.35 s |
+
+Nowhere more than a tenth of a second apart. That's what repairing the simulation ([7.10](#710-the-simulation-that-was-too-good)) was good for: you can try an idea on a laptop, and trust the answer before anyone's page changes.
+
+It also helps where we can't measure. For contests we only have these **simulated** numbers:
+
+| | First release | Now |
+|---|--:|--:|
+| Contest: read the problem | 0.75 s | 0.84 s |
+| Contest: type in the editor | 1.80 s | **1.41 s** |
+| Contest: submit to verdict (SQL, 5 tests) | 1.33 s | **1.02 s** |
 
 ### 14.3 The server by itself
 
@@ -1885,7 +1953,7 @@ We don't know, and this page won't claim it. We haven't measured Google Docs, Re
 
 What we can say:
 
-- **Against ourselves**, it's 1.6 to 18 times faster than it was, measured on the live site.
+- **Against ourselves**, it's 2.2 to 13 times faster than it was, measured on the live site.
 - **For its hosting**, it does very well. When a trip takes 260 ms and you can read your code after about 0.4 s, there is almost nothing left but a single trip.
 - **The ideas are the ones the big products use:** edits that merge, one call per page, starting early, showing text before the editor, pushing instead of asking. What they have in addition is servers close to you, and that's our next step ([17](#17-what-is-still-slow-and-what-comes-next)).
 
@@ -1956,7 +2024,8 @@ If the first visit ever has to be fast, the honest solution is Render's paid pla
 | The server restarts | A short pause | It saves everything before it stops. Your browser reconnects ([7.1](#71-half-the-typing-was-gone)) | No |
 | The server crashes without warning | A short pause | Your browser still has your typing and hands it over when it reconnects | Only if everyone also closes the page before then: the last seconds |
 | The server fell asleep | The first page waits, up to a minute | It wakes up. Files come back from Postgres | No |
-| A new release | Usually nothing | Two servers for a minute ([7.4](#74-the-release-that-undid-the-last-minute)) | No |
+| A new release | Usually nothing | Two servers for a minute ([7.4](#74-the-release-that-undid-the-last-minute)) | Only if someone reloads or reconnects in that minute while others keep typing in the same file ([7.11](#711-one-room-two-servers)) |
+| You create a file at the moment of a release | It opens a little later than usual | Your page finds out that it's still connected to the old server, and the whole room moves to the new one ([7.11](#711-one-room-two-servers)) | No |
 | You return with an old copy | Your text joins the current one, or the current one stays | [7.2](#72-the-laptop-that-slept) | In one rare case: several people return with typing in the same old copy |
 | You're removed from a room while typing | A page that says so | Your connection is closed with a code your browser understands | Your last letters aren't accepted |
 | A runner loses its connection while judging | The verdict takes longer | The submission goes back to the queue and keeps its place | |
@@ -1985,6 +2054,8 @@ If the first visit ever has to be fast, the honest solution is Render's paid pla
 **5. A restart with 30 people in one file.** Nothing is lost, but on a tenth of a CPU the server is slow for a while as everyone comes back at once.
 
 **6. Git history on the free plan.** Files survive a restart, commits don't. A permanent disk would fix it.
+
+**7. The minute with two servers.** Someone who reloads or reconnects right after a release can be on another server than the rest of the room, and typing can get lost ([7.11](#711-one-room-two-servers)). The old server should send its people over as soon as it notices that somebody else is saving the same file.
 
 ---
 

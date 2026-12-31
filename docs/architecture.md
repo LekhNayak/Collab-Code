@@ -25,6 +25,7 @@ Every workspace has **one Yjs document on the server**, named `ws-<workspaceId>`
 
 - `files`: one shared text per file path. Only the server adds entries. When a file isn't in the document yet, the client calls `POST /git/open/...` and the server loads it from disk; files that came with the connection are already there. The content reaches every client over the WebSocket, so two people opening the same file can never duplicate it.
 - `saved`: a hash of each file's last version the database has, and whether it uses CRLF line endings or a BOM.
+- `meta`: announcements. `treeRev` changes when files were added, removed or renamed, and pages then load their file list again. `moved` takes everyone to a new server (see "In a deploy").
 
 **In the browser**, the IDE keeps one document WebSocket and one Monaco editor for the whole session. Each open tab gets its own Monaco model bound to that file's shared text, so switching tabs is a model swap that keeps undo history, cursor and scroll position. A tab shows the unsaved dot while the hash of its text differs from the saved hash.
 
@@ -37,6 +38,8 @@ The document server (`collab/yws.ts`, a trimmed copy of y-websocket's server) se
 **Failures:** if the database is unreachable, the file stays marked unsaved and the save is retried with backoff. If a file was changed outside the editor (a git pull, an upload) since the document last saved it, the disk wins. The server remembers the size and modification time of what it last wrote, so it only reads a file back when something else may have changed it.
 
 **In a deploy** the previous server keeps its people, and keeps saving, for a minute or more after the new one starts. So for its first three minutes a server checks the database for versions it didn't write itself and puts them on its disk.
+
+Requests, however, reach the new server at once, while a page's WebSocket is still with the previous one. When the new server refuses to open a file because the caller isn't connected to it (409), the page sets `meta.moved` in the document and reconnects, and so does every page that receives it (`collab/openCollabFile.ts` in the client). Moving only one person would leave two servers saving the same files. That can still happen when someone reloads or reconnects in that minute: if both sides then type in the same file for longer than `RECONNECT_GRACE_MS`, one side's typing is lost.
 
 **After a restart** the disk can also hold a save that nobody was told about. Each autosave records whose edits it contains (`File.stateVector`), so the server can tell that from an outside change: a reconnecting document that has all of those edits wins. If some are missing, it waits up to 20 s (`RECONNECT_GRACE_MS`) for the people who made them, then takes the saved version.
 

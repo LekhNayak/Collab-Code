@@ -42,7 +42,7 @@ PUT <jwt>
 | `POST /git/init` | Prepares a workspace, and adds a starter file to a brand-new one. |
 | `POST /git/enter/:workspaceId` | Opens a workspace in one call: its file `tree`, its saved `session` (created if there is none), and `preview`, the `path` and beginning (100 lines, 20,000 characters at most) of the active tab, unsaved typing included. `preview` is missing if no text file is open. A brand-new workspace gets `main.py`, if the caller may write. Read-only members may call it. |
 | `GET /git/tree/:workspaceId` | File tree. |
-| `POST /git/open/:workspaceId/*` | Loads a file into the live document. The content arrives over the WebSocket. |
+| `POST /git/open/:workspaceId/*` | Loads a file into the live document. The content arrives over the WebSocket. Returns 409 if the document isn't open on this server or, in the first minutes after a deploy, if the caller isn't connected to it: connect again, then repeat the call. |
 | `POST /git/flush/:workspaceId` | Saves pending editor changes now (Ctrl+S). |
 | `GET /git/search/:workspaceId?q=…` | Searches the workspace's files. `regex=1` for a regular expression, `case=1` to match case. Returns files with the line, column and a preview of each match. At most 500 results; skips `.git`, `node_modules`, binary files and files over 2 MB. 400 for an invalid regular expression. |
 | `GET /git/file/:workspaceId/*` | Reads a file, with live editor content if it's open. |

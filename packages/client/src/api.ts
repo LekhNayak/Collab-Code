@@ -168,7 +168,7 @@ export async function readFile(workspaceId: string, filePath: string) {
 export async function openFile(workspaceId: string, filePath: string) {
     const cleanPath = filePath.replace(/^\//, '');
     const res = await fetch(`${API_BASE}/git/open/${workspaceId}/${cleanPath}`, { method: 'POST' });
-    if (!res.ok) throw new Error((await res.json()).error);
+    if (!res.ok) throw Object.assign(new Error((await res.json()).error), { status: res.status });
     return res.json();
 }
 

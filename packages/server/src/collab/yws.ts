@@ -33,7 +33,7 @@ const BATCH_ABOVE = 10;
 const MAX_LIVE_DOCS = Number(process.env.MAX_LIVE_DOCS) || 300;
 
 // hasEverything: this connection was sent the whole document when it opened (and every update since)
-export type DocConnection = WebSocket & { readOnly?: boolean; hasEverything?: boolean };
+export type DocConnection = WebSocket & { userId?: string; readOnly?: boolean; hasEverything?: boolean };
 
 export interface Persistence {
     bindState(docName: string, doc: WSSharedDoc): void;

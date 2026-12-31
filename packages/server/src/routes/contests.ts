@@ -737,11 +737,11 @@ router.post('/:id/open', handle(async (req, res) => {
             if (!canCreate) throw new HttpError(404, 'No code was written for this problem in this language');
             gitService.writeFile(workspaceId, filePath, language.template);
             // Into the editor first, so it isn't waiting for the database
-            const opened = openFile(workspaceId, filePath);
+            const opened = openFile(workspaceId, filePath, access.user.id);
             await persist(workspaceId, () => store.upsertFile(workspaceId, filePath, Buffer.from(language.template, 'utf-8')));
             return opened;
         }
-        return openFile(workspaceId, filePath);
+        return openFile(workspaceId, filePath, access.user.id);
     });
     if (!result.ok) throw new HttpError(result.status, result.error);
     res.json({ path: filePath, readOnly: !canCreate });

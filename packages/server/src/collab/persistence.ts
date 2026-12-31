@@ -138,7 +138,7 @@ function remember(state: DocState, p: string, abs: string, h: string, committed:
     else state.written.delete(p);
 }
 
-const liveDoc = (ws: string): Y.Doc | undefined => docs.get(docNameFor(ws));
+const liveDoc = (ws: string) => docs.get(docNameFor(ws));
 export const isLive = (ws: string) => docs.has(docNameFor(ws));
 
 const cameAlive = new EventEmitter().setMaxListeners(0); // by document name
@@ -583,10 +583,12 @@ export function initCollabPersistence(): void {
 
 export type OpenResult = { ok: true } | { ok: false; status: number; error: string };
 
-// Loads a file into the workspace's live doc, if it isn't there already
-export function openFile(ws: string, filePath: string): OpenResult {
+// Loads a file into the workspace's live doc, if it isn't there already. `userId`: whoever waits for it to arrive over
+// their connection. During a deploy that can still be with the previous server, while others here have the doc open.
+export function openFile(ws: string, filePath: string, userId?: string): OpenResult {
     const doc = liveDoc(ws);
-    if (!doc) return { ok: false, status: 409, error: 'Not connected to this workspace yet' };
+    const elsewhere = doc && userId && store.previousMayBeSaving() && ![...doc.conns.keys()].some(c => c.userId === userId);
+    if (!doc || elsewhere) return { ok: false, status: 409, error: 'Not connected to this workspace yet' };
     const p = store.normalizePath(filePath);
     const files = filesOf(doc);
     if (files.has(p)) return { ok: true };

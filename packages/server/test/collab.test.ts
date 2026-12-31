@@ -45,7 +45,7 @@ import { stopPresenceEcho } from '../../client/src/collab/presenceEcho';
 import { gitService } from '../src/services/GitService';
 import { approveRequest, createRoom, joinRoom, refresh } from '../src/collab/rooms';
 import { cyrb53 } from '../src/collab/text';
-import { auth, createUser, sleep, waitFor } from './helpers';
+import { auth, createUser, dbContent, sleep, waitFor } from './helpers';
 
 let server: http.Server;
 let base: string;
@@ -124,11 +124,6 @@ async function openFile(room: string, client: Awaited<ReturnType<typeof yClient>
     await request(app).post(`/git/open/${room}${path}`).set(auth(token)).expect(200);
     return waitFor(() => client.files.get(path));
 }
-
-const dbContent = async (room: string, path: string) => {
-    const row = await prisma.file.findUnique({ where: { workspaceId_path: { workspaceId: room, path } } });
-    return row?.data ? Buffer.from(row.data).toString('utf8') : null;
-};
 
 describe('the Yjs server', () => {
     it("doesn't send a client's own edits back to it, but sends them to everyone else", async () => {

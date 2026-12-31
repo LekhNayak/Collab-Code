@@ -37,7 +37,7 @@ export const setupWebSocket = (server: Server) => {
     });
 
     wss.on('connection', (ws: any, req: any, socketConfig: any) => {
-        const { docName, isReadOnly, collab, kind, registryKey, events, run, opening } = socketConfig as any;
+        const { docName, userId, isReadOnly, collab, kind, registryKey, events, run, opening } = socketConfig as any;
         metrics.wsOpened(kind);
         ws.on('close', () => metrics.wsClosed(kind));
 
@@ -59,6 +59,7 @@ export const setupWebSocket = (server: Server) => {
             return;
         }
 
+        ws.userId = userId;
         // Read-only connections receive the document but their edits are dropped (collab/yws.ts checks
         // ws.readOnly on every message, so a role change or a block applies without reconnecting)
         ws.readOnly = !!isReadOnly;
@@ -258,7 +259,7 @@ export const setupWebSocket = (server: Server) => {
             }
 
             wss.handleUpgrade(request, socket, head, (ws) => {
-                wss.emit('connection', ws, request, { docName, isReadOnly, collab, kind, registryKey, opening });
+                wss.emit('connection', ws, request, { docName, userId: String(decoded.id), isReadOnly, collab, kind, registryKey, opening });
             });
         } catch (err: any) {
             console.error('[WS Upgrade] Error:', err.message);

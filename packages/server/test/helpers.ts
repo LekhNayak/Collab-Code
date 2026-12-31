@@ -59,6 +59,12 @@ export async function createSubmission(contestId: string, problemId: string, use
     });
 }
 
+// What the database has for a workspace's file
+export const dbContent = async (room: string, path: string) => {
+    const row = await prisma.file.findUnique({ where: { workspaceId_path: { workspaceId: room, path } } });
+    return row?.data ? Buffer.from(row.data).toString('utf8') : null;
+};
+
 export const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 export async function waitFor<T>(check: () => Promise<T | null | undefined | false> | T | null | undefined | false, timeoutMs = 10_000, everyMs = 50): Promise<T> {

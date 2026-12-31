@@ -169,7 +169,7 @@ router.post('/open/:workspaceId/*', async (req: Request, res: Response) => {
         return res.status(400).json({ error: 'File path is required' });
     }
     try {
-        const result = await inWorkspace(workspaceId, () => openFile(workspaceId, filePath));
+        const result = await inWorkspace(workspaceId, () => openFile(workspaceId, filePath, (req as any).user?.id));
         if (!result.ok) return res.status(result.status).json({ error: result.error });
         res.status(200).json({ path: store.normalizePath(filePath) });
     } catch (error: any) {

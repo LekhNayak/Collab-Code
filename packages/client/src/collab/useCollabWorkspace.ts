@@ -8,9 +8,9 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import * as Y from 'yjs';
 import { WebsocketProvider } from 'y-websocket';
+import { followMoves } from './openCollabFile';
 import { stopPresenceEcho } from './presenceEcho';
 import { WS_BASE } from '../config';
-import { openFile as apiOpenFile } from '../api';
 import { cyrb53, type SavedMeta } from './hash';
 
 export interface CollabWorkspace {
@@ -24,10 +24,6 @@ const CURSOR_COLORS = [
     '#f44747', '#dcdcaa', '#4ec9b0', '#569cd6', '#c586c0',
     '#ce9178', '#9cdcfe', '#d7ba7d', '#608b4e', '#d16969',
 ];
-
-// Render's free plan can take ~a minute to wake up
-const CONNECT_TIMEOUT_MS = 60000;
-const OPEN_TIMEOUT_MS = 15000;
 
 // The server closes with a 4xxx code when this person may no longer use the document (removed from the room,
 // the exam or the contest). y-websocket would otherwise reconnect forever, each attempt costing the server an
@@ -61,7 +57,9 @@ function connect(roomId: string, user: User): CollabWorkspace {
         color: CURSOR_COLORS[Math.floor(Math.random() * CURSOR_COLORS.length)],
     });
     console.log(`[Collab] Connecting to room: ${roomId} as ${user.name}`);
-    return { doc, provider, files: doc.getMap('files'), saved: doc.getMap('saved') };
+    const workspace: CollabWorkspace = { doc, provider, files: doc.getMap('files'), saved: doc.getMap('saved') };
+    followMoves(workspace);
+    return workspace;
 }
 
 function close({ doc, provider }: CollabWorkspace) {
@@ -118,75 +116,6 @@ export function useCollabWorkspace(roomId: string | undefined, user: User, enabl
     return workspace;
 }
 
-function waitForSync(provider: WebsocketProvider): Promise<void> {
-    if (provider.synced) return Promise.resolve();
-    return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-            provider.off('sync', onSync);
-            reject(new Error('Could not connect to the collaboration server'));
-        }, CONNECT_TIMEOUT_MS);
-        const onSync = (isSynced: boolean) => {
-            if (!isSynced) return;
-            clearTimeout(timer);
-            provider.off('sync', onSync);
-            resolve();
-        };
-        provider.on('sync', onSync);
-    });
-}
-
-function waitForKey<T>(map: Y.Map<T>, key: string, timeoutMs: number): { promise: Promise<void>; cancel: () => void } {
-    let cancel = () => {};
-    const promise = new Promise<void>((resolve, reject) => {
-        if (map.has(key)) return resolve();
-        const timer = setTimeout(() => {
-            cancel();
-            reject(new Error('Timed out loading the file'));
-        }, timeoutMs);
-        const onChange = () => {
-            if (!map.has(key)) return;
-            cancel();
-            resolve();
-        };
-        cancel = () => {
-            clearTimeout(timer);
-            map.unobserve(onChange);
-        };
-        map.observe(onChange);
-    });
-    return { promise, cancel };
-}
-
-// Makes sure a file is in the shared doc. Instant if it came with the connection or anyone already opened it this
-// session; otherwise the server loads it from disk and it arrives over the WebSocket.
-// `load` asks the server to do that where the file may not exist yet (contests use their own route, which creates it), so
-// it isn't worth waiting for the connection first: the server does the waiting.
-export async function openCollabFile(
-    ws: CollabWorkspace,
-    workspaceId: string,
-    path: string,
-    load?: () => Promise<unknown>,
-): Promise<void> {
-    if (!load) await waitForSync(ws.provider);
-    if (ws.files.has(path)) return;
-    // Subscribe before asking: the update can arrive before the HTTP response
-    const arrival = waitForKey(ws.files, path, load ? CONNECT_TIMEOUT_MS : OPEN_TIMEOUT_MS);
-    const ask = load ?? (() => apiOpenFile(workspaceId, path));
-    const connected = ws.provider.synced;
-    try {
-        await ask().catch(async err => {
-            if (connected) throw err;
-            // Our connection took longer than the server waits for one: ask again once it is there
-            await waitForSync(ws.provider);
-            if (!ws.files.has(path)) await ask();
-        });
-    } catch (err) {
-        arrival.cancel();
-        throw err;
-    }
-    await arrival.promise;
-}
-
 // A file's shared text, or null until the document has it. React looks again right after it starts listening, so a file
 // that arrives between drawing the page and listening isn't missed.
 export function useFileText(ws: CollabWorkspace | null, path: string): Y.Text | null {
@@ -222,7 +151,8 @@ export function useOnlineCount(ws: CollabWorkspace | null): number {
 
 // Calls `onChange` whenever anyone (including this client) adds, removes, moves or uploads files, as announced by the
 // server through `meta.treeRev`. The first value that arrives on connect is a change too: it covers anything that
-// happened between loading the tree over HTTP and the live connection coming up.
+// happened between loading the tree over HTTP and the live connection coming up. So is moving to a new server
+// (openCollabFile.ts), which could not tell us about changes until now.
 // `announcedAt` is when the first announcement of the burst arrived: a tree fetched after that includes the change.
 export function useTreeChanges(ws: CollabWorkspace | null, onChange: (announcedAt: number) => void): void {
     const latest = useRef(onChange);
