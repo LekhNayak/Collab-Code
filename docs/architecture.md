@@ -4,6 +4,7 @@
 
 - [Workspaces](#workspaces)
 - [Editing and saving](#editing-and-saving)
+- [Round trips](#round-trips)
 - [Project structure](#project-structure)
 
 ## Workspaces
@@ -22,7 +23,7 @@ Students and contest participants get a workspace each, so they can't see one an
 
 Every workspace has **one Yjs document on the server**, named `ws-<workspaceId>`. It holds:
 
-- `files`: one shared text per file path. Only the server adds entries. The first time anyone opens a file, the client calls `POST /git/open/...` and the server loads it from disk. The content then reaches every client over the WebSocket, so two people opening the same file can never duplicate it.
+- `files`: one shared text per file path. Only the server adds entries. When a file isn't in the document yet, the client calls `POST /git/open/...` and the server loads it from disk; files that came with the connection are already there. The content reaches every client over the WebSocket, so two people opening the same file can never duplicate it.
 - `saved`: a hash of each file's last version the database has, and whether it uses CRLF line endings or a BOM.
 
 **In the browser**, the IDE keeps one document WebSocket and one Monaco editor for the whole session. Each open tab gets its own Monaco model bound to that file's shared text, so switching tabs is a model swap that keeps undo history, cursor and scroll position. A tab shows the unsaved dot while the hash of its text differs from the saved hash.
@@ -35,9 +36,11 @@ The document server (`collab/yws.ts`, a trimmed copy of y-websocket's server) se
 
 **Failures:** if the database is unreachable, the file stays marked unsaved and the save is retried with backoff. If a file was changed outside the editor (a git pull, an upload) since the document last saved it, the disk wins. The server remembers the size and modification time of what it last wrote, so it only reads a file back when something else may have changed it.
 
+**In a deploy** the previous server keeps its people, and keeps saving, for a minute or more after the new one starts. So for its first three minutes a server checks the database for versions it didn't write itself and puts them on its disk.
+
 **After a restart** the disk can also hold a save that nobody was told about. Each autosave records whose edits it contains (`File.stateVector`), so the server can tell that from an outside change: a reconnecting document that has all of those edits wins. If some are missing, it waits up to 20 s (`RECONNECT_GRACE_MS`) for the people who made them, then takes the saved version.
 
-**Old copies.** When everyone has left, the server forgets the document. If someone returns later with their old copy, after the file was loaded afresh for others, theirs replaces it only if it is the current text plus their own unsaved typing; otherwise the current one is kept. An untouched old copy is never written over a file that was deleted, or replaced by one the editor can't open.
+**Old copies.** When everyone has left, the server forgets the document. If someone returns later with their old copy, after the file was loaded afresh for others, theirs replaces it only if it is the current text plus their own unsaved typing; otherwise the current one is kept. If nobody has typed in the current one, and theirs has typing on top of some other version, the server asks the database: their typing goes in if their copy contains everything that was saved. One limit: if several people come back from the same old document after the file was loaded afresh, only the first one's unsaved typing is kept. An untouched old copy is never written over a file that was deleted, or replaced by one the editor can't open.
 
 **Shutdown:** on `SIGTERM` every document connection is paused and new ones are refused (code 1012), so a backlog of typing and cursors can't hold up the saves. Clients keep what they type and send it to the next instance when they reconnect. Then everything is saved: open documents, documents whose last person just left, and every queued database write.
 
@@ -53,6 +56,21 @@ The document server (`collab/yws.ts`, a trimmed copy of y-websocket's server) se
 
 **Refused connections:** a WebSocket the server won't allow is accepted and immediately closed with 4000 plus the HTTP status (4401 not signed in, 4403 not allowed, 4404 not found). Browsers can't see the status of a refused upgrade, so clients used to retry forever; with a close code they stop.
 
+## Round trips
+
+The server answers in milliseconds, but each trip between the browser and the server costs the distance between them. What matters is how many trips have to wait for one another. For the measured numbers, see [Where to host](deployment.md#where-to-host). What the project does about it:
+
+- Calls that need no CORS preflight, so no permission trip comes first ([API](api.md#how-the-web-client-sends-its-calls)).
+- One call to enter a room, exam workspace or contest. It returns everything the page needs: the file tree, the session, and for contests the problems and submissions.
+- Independent database queries run side by side.
+- The document and the files likely to be shown come with the WebSocket connection of a page that is opening a workspace: small files (up to 128 KB in total and 50 files) and the saved tabs. Not in the first three minutes after the server starts, because people who were in a room are still coming back with what they typed.
+- `startPage.ts` makes a page's first calls while its code is still loading, and opens the document's connection too. The pages people come from (the room list, contests, taking an exam) download the editor in the background.
+- A file change answers with the new file tree, so the explorer doesn't ask again.
+- A contest verdict is pushed with its details, instead of the page asking for it.
+- While Monaco loads, the beginning of the file is shown as text (`components/CodePreview.tsx`).
+
+Before adding a request to a page, check whether an existing answer can carry the data.
+
 ## Project structure
 
 ```
@@ -64,6 +82,7 @@ packages/
 │       ├── roomApi.ts              Collab room access calls
 │       ├── contestApi.ts           Contest calls and display helpers
 │       ├── config.ts               API and WebSocket URLs
+│       ├── startPage.ts            First calls, made while the page's code loads
 │       ├── monacoSetup.ts          Bundled Monaco, workers and editor themes
 │       ├── pages/
 │       │   ├── Hub.tsx             Home (/)
@@ -86,6 +105,7 @@ packages/
 │       ├── components/
 │       │   ├── IDELayout.tsx       IDE shell (/room/:roomId and /e/:roomId)
 │       │   ├── Editor.tsx          One Monaco instance, one model per tab
+│       │   ├── CodePreview.tsx     The file's start as text while Monaco loads
 │       │   ├── Terminal.tsx        Terminal and code execution
 │       │   ├── SearchPanel.tsx     Search across the workspace's files
 │       │   ├── FileExplorer.tsx    File tree
@@ -105,7 +125,7 @@ packages/
 │   ├── src/
 │   │   ├── index.ts                Entry, routes, shutdown
 │   │   ├── socket/index.ts         WebSocket modes and who may connect
-│   │   ├── middleware/             Auth, rate limits, request log
+│   │   ├── middleware/             Auth, rate limits, request log, plain-text calls (plainRequests.ts)
 │   │   ├── routes/                 auth, git, execution, sessions, exam, contests, collab
 │   │   ├── events/                 Events WebSocket: topics, access, "this changed" notifications
 │   │   ├── collab/
@@ -122,6 +142,7 @@ packages/
 │   │       ├── execution/          Runner hub, the terminal's run socket, Wandbox batch harness, multi-file runs
 │   │       ├── search.ts           Workspace search
 │   │       ├── sessionService.ts   IDE sessions
+│   │       ├── enterWorkspace.ts   Tree and session for entering a workspace
 │   │       ├── extensionRegistry.ts
 │   │       └── contest/            Judge, verdicts, leaderboard, SQL runner, test upload
 │   └── prisma/schema.prisma

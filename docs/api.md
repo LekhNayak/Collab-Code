@@ -4,6 +4,7 @@
 
 Except for `/auth/register`, `/auth/login`, `/auth/guest`, `/healthz` and `/internal/metrics` (which has its own token, see [Deployment](deployment.md#measuring)), every request needs `Authorization: Bearer <jwt>`. Requests are rate limited, to 200 per minute per user overall and lower on expensive routes.
 
+- [How the web client sends its calls](#how-the-web-client-sends-its-calls)
 - [Auth](#auth)
 - [Files and Git](#files-and-git)
 - [Collab rooms](#collab-rooms)
@@ -12,6 +13,18 @@ Except for `/auth/register`, `/auth/login`, `/auth/guest`, `/healthz` and `/inte
 - [Sessions and extensions](#sessions-and-extensions)
 - [Code execution](#code-execution)
 - [WebSocket](#websocket)
+
+## How the web client sends its calls
+
+A cross-origin call with an `Authorization` header makes the browser ask the server for permission first (a CORS preflight), which is one more round trip. So the web client sends most of its calls as a plain-text POST: the first line is `<method> <token>`, the JSON body follows it, and the URL is the same. The server turns it back into the ordinary call (`middleware/plainRequests.ts`), so routes don't know the difference. Ordinary calls with headers work as before. Uploads and bodies over 64 KB use headers, and so do signing in and registering: the plain form is accepted only where a signed-in user is needed anyway.
+
+```http
+POST /git/file/<workspaceId>/main.py
+Content-Type: text/plain
+
+PUT <jwt>
+{"content":"print('hello')"}
+```
 
 ## Auth
 
@@ -27,16 +40,17 @@ Except for `/auth/register`, `/auth/login`, `/auth/guest`, `/healthz` and `/inte
 | Endpoint | Description |
 |---|---|
 | `POST /git/init` | Prepares a workspace, and adds a starter file to a brand-new one. |
+| `POST /git/enter/:workspaceId` | Opens a workspace in one call: its file tree and saved session (created if there is none). A brand-new one gets `main.py`, if the caller may write. Read-only members may call it. |
 | `GET /git/tree/:workspaceId` | File tree. |
 | `POST /git/open/:workspaceId/*` | Loads a file into the live document. The content arrives over the WebSocket. |
 | `POST /git/flush/:workspaceId` | Saves pending editor changes now (Ctrl+S). |
 | `GET /git/search/:workspaceId?q=…` | Searches the workspace's files. `regex=1` for a regular expression, `case=1` to match case. Returns files with the line, column and a preview of each match. At most 500 results; skips `.git`, `node_modules`, binary files and files over 2 MB. 400 for an invalid regular expression. |
 | `GET /git/file/:workspaceId/*` | Reads a file, with live editor content if it's open. |
 | `PUT /git/file/:workspaceId/*` | Overwrites a file. Open editors update. |
-| `POST /git/file/:workspaceId/*` | Creates a file or folder. |
-| `PATCH /git/file/:workspaceId` | Renames or moves a file or folder. |
-| `DELETE /git/file/:workspaceId/*` | Deletes a file or folder. |
-| `POST /git/upload/:workspaceId` | Uploads a folder or ZIP. |
+| `POST /git/file/:workspaceId/*` | Creates a file or folder. With `open: true`, a created file is also loaded into the live document. The answer has the new `tree`. |
+| `PATCH /git/file/:workspaceId` | Renames or moves a file or folder. The answer has the new `tree`. |
+| `DELETE /git/file/:workspaceId/*` | Deletes a file or folder. The answer has the new `tree`. |
+| `POST /git/upload/:workspaceId` | Uploads a folder or ZIP. The answer has the new `tree`. |
 | `GET /git/download/:workspaceId` | Downloads the workspace. |
 | `POST /git/clone` | Clones a GitHub repository into an empty workspace. Returns 409 if it already has files. |
 | `POST /git/repo/init/:workspaceId` | Turns the workspace into a Git repository. |
@@ -48,8 +62,8 @@ Except for `/auth/register`, `/auth/login`, `/auth/guest`, `/healthz` and `/inte
 
 | Endpoint | Description |
 |---|---|
-| `POST /collab/rooms` | Creates a room with the role newcomers get. |
-| `POST /collab/rooms/:roomId/join` | Enters a room, or asks to. |
+| `POST /collab/rooms` | Creates a room with the role newcomers get. With `sessionName`, also creates an IDE session and returns it. |
+| `POST /collab/rooms/:roomId/join` | Enters a room, or asks to. Those who are in also get `workspace` (the file tree and session), so the page needn't call `/git/enter`. |
 | `GET /collab/rooms/:roomId` | Your standing in the room, and its members. |
 | `PATCH /collab/rooms/:roomId` | Sets the newcomers' role (owner). |
 | `POST /collab/rooms/:roomId/members/:userId/role` | Changes a member's role. |
@@ -81,11 +95,12 @@ Except for `/auth/register`, `/auth/login`, `/auth/guest`, `/healthz` and `/inte
 |---|---|
 | `POST /contests`, `GET /contests/mine` | Creates a contest, or lists the ones you organize and joined. |
 | `GET /contests/resolve/:code` | Lobby info: phase, times, your status and the server's clock. |
+| `POST /contests/enter` | Body `{ code }`. The lobby info of `resolve`, plus the problems, the judge and your submissions for whoever may see the problems. |
 | `GET /contests/:id/admin`, `PATCH /contests/:id`, `POST /contests/:id/start`, `unschedule`, `end`, `DELETE /contests/:id` | Organizer: settings and schedule. |
 | `/contests/:id/problems…`, `/contests/:id/problems/:pid/tests…` | Organizer: problems, test cases, bulk upload, rejudge. |
 | `POST /contests/:id/join`, `GET /contests/:id/problems` | Join, and read problems with their samples once started. |
 | `POST /contests/:id/open` | Opens your file for a problem and language. |
-| `POST /contests/:id/run`, `POST /contests/:id/submit` | Run on samples or custom input, or submit for judging. |
+| `POST /contests/:id/run`, `POST /contests/:id/submit` | Run on samples or custom input, or submit for judging. `submit` answers with the submission's summary (status, verdict, tests passed, score). |
 | `GET /contests/:id/submissions`, `/submissions/:sid` | Your submissions, with a verdict per test. |
 | `GET /contests/:id/leaderboard` | Standings. |
 | `GET /contests/:id/monitor`, `POST /contests/:id/participants/:uid/block`, `unblock`, `remove` | Organizer live view and moderation. |
@@ -118,7 +133,7 @@ Connect to `ws://localhost:3001/<code>?token=<jwt>`. Each document connection jo
 | Mode | Path or parameters | Description |
 |---|---|---|
 | Collab | `/<CR-code>` | The room's document. Read-only for people who can't edit. |
-| Collab control | `/<CR-code>?mode=collab-control` | Presence, join requests, roles and comments as JSON messages. |
+| Collab control | `/<CR-code>?mode=collab-control` | Presence, join requests, roles and comments as JSON messages. The comment thread is sent once the person is in. |
 | Exam | `/<EX-code>` | The student's own document. Read-only while they're blocked; closed (code 4003) when they're removed. |
 | Exam monitor | `/?mode=admin-monitor&examId=&studentId=` | Read-only view of a student's document (admin). |
 | Contest | `/<CT-code>` | The participant's own document. Becomes read-only when they're blocked or the contest ends, and closes (4003) when they're removed. |
@@ -126,6 +141,8 @@ Connect to `ws://localhost:3001/<code>?token=<jwt>`. Each document connection jo
 | Events | `/_/events?mode=events` | "This changed" notifications, so pages reload instead of polling. See below. |
 | Run | `/_/run?mode=run` | The terminal's runs: `{t:'start', code, language, workspaceId?, path?}`, then `stdin`, `eof` and `kill`. The server sends `started` (backend, interactive), `out` as the program prints, and `exit`. Interactive only on a runner. |
 | Runners | `/_/runners` | Runner agents, with `Authorization: Bearer <runner token>` instead of a user token. See [Runners](runner.md#protocol). |
+
+The collab, exam and contest document connections take `open=1` when the page is opening the workspace, not reconnecting: the document, the workspace's small files and its saved tabs are then sent right away. Monitors ignore the flag. See [Round trips](architecture.md#round-trips).
 
 ### Events
 
@@ -141,7 +158,7 @@ One connection per browser tab. The client subscribes to topics; the server chec
 
 | Topic | Who may subscribe | Messages (`data`) |
 |---|---|---|
-| `user` | Anyone (their own) | `{type:"submission", contestId, id, status}` when their submission is claimed, makes progress or finishes; `{type:"contest-status", contestId, status}` when blocked, unblocked or removed; `{type:"exam-status", examId, blocked, removed, reason}` |
+| `user` | Anyone (their own) | `{type:"submission", contestId, id, status, submission?}` when their submission is claimed, makes progress or finishes. `submission` is the finished submission, as `GET /contests/:id/submissions/:sid` answers it, and comes with the status `DONE` or `ERROR`; `{type:"contest-status", contestId, status}` when blocked, unblocked or removed; `{type:"exam-status", examId, blocked, removed, reason}` |
 | `contest:<id>` | The organizer and participants | `{type:"contest"}` on start, end, rescheduling or settings changes; `{type:"leaderboard"}` when standings change (at most every 3 s) |
 | `contest-admin:<id>` | The organizer | `{type:"changed", what:[...]}`, `what` naming submissions, participants, events, leaderboard or contest (at most every second) |
 | `exam:<id>` | Admins | `{type:"changed"}` on any join, run, alert, tab switch, block or removal (at most every second) |

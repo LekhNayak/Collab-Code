@@ -4,7 +4,7 @@
 
 In December 2026 the project was re-architected for speed and scale, still on free hosting (Vercel, Render free, Neon free, Wandbox), without losing a feature. This page records what changed, how it was checked, and what remains.
 
-**Status:** phases 0 to 7 are done and merged into `main`. What's left is a few smaller items, listed below.
+**Status:** phases 0 to 8 are done. Phases 0 to 7 are merged into `main`. What's left is a few smaller items, listed below.
 
 | Phase | What | Status |
 |---|---|---|
@@ -16,6 +16,7 @@ In December 2026 the project was re-architected for speed and scale, still on fr
 | 5 | Execution: batch judging, browser runs, search, multi-file runs | Done |
 | 6 | Go runner agent | Done (no runner started in production yet) |
 | 7 | Platform upgrades: Node 24, tini, CPU-time SQL limits | Done (Prisma 7 measured and deferred) |
+| 8 | Fewer round trips | Done |
 
 Decisions that stay: no Oracle Cloud; Go only for the code runner (the API and real-time server stay TypeScript); a self-hosted Piston, including one behind ngrok, must keep working with nothing but `PISTON_URL`; everything runs on free plans.
 
@@ -23,7 +24,7 @@ Decisions that stay: no Oracle Cloud; Go only for the code runner (the API and r
 
 ### Phase 0: safety net
 
-- **Tests.** A vitest and supertest suite against a local Postgres. It now has 83 tests in 10 files, covering the risky parts: WebSocket access, saving, rooms, exams, contests, the judge, execution, files and Git. See [Testing](testing.md).
+- **Tests.** A vitest and supertest suite against a local Postgres. It now has 146 tests in 13 files, covering the risky parts: WebSocket access, saving, rooms, exams, contests, the judge, execution, files and Git. See [Testing](testing.md).
 - **Local Postgres** in `docker-compose.yml`, so local development no longer shares the production judge queue.
 - **`/internal/metrics`** (token-protected): event-loop lag, memory, sockets by kind, database queries per minute, runs by backend, save times, connected runners.
 - **Manual UI checklist** in [Testing](testing.md), extended in every phase.
@@ -140,9 +141,34 @@ Why it's heavier:
 8. Use `migrate reset --force` without the removed flags. Prisma 7 refuses to reset a database when run by an AI agent unless the user consents.
 9. Remove `openssl` and the `.prisma` copy from the Dockerfile.
 
+### Phase 8: fewer round trips
+
+The earlier phases made the server fast; this one is about the distance to it. Opening a room made 19 requests, most of them waiting for the one before, and a contest verdict took 4 seconds for a query that is judged in 10 ms. Now one request enters a room, exam workspace or contest with everything the page needs, the document and the likely files come with the WebSocket, and verdicts are pushed with their details. The full list is in [Architecture: Round trips](architecture.md#round-trips).
+
+Medians of three to six runs (saving: one), in milliseconds:
+
+| | Before | After | After, if the API and its database were both near the users |
+|---|--:|--:|--:|
+| Reload a room you use: the code can be read | 2,668 | 395 | 355 |
+| Reload a room you use: the editor can be typed in | 2,668 | 742 | 524 |
+| Open a room from the room list | 2,384 | 412 | |
+| A first visit ever, by link (nothing cached, 20 Mbps) | 2,994 | 665 | |
+| Open another file | 599 | 30 | 30 |
+| Create a file | 1,582 | 455 | 159 |
+| Open a contest: the problem shows | 2,061 | 635 | 433 |
+| Submit to verdict (SQL problem, 5 tests) | 3,601 | 1,015 | 400 |
+| Open the leaderboard | 996 | 620 | 219 |
+| Save (Ctrl+S) | 563 | 285 | 91 |
+
+How they were measured: the real client in Chrome against the real server on one laptop, with proxies in between adding the distances measured on the live site from India (260 ms between browser and API, 60 ms between API and database; 75 ms and 2 ms in the last column). They leave out the free plan's slow CPU, and **the live site itself has not been measured after the change**.
+
+What was in the way, besides the number of requests: Prisma's `updateMany` is three trips to the database (`BEGIN` and `COMMIT` are one each), and a connection's first use of a query is two, so what remains is mostly the distance between the API and the database. And with the network out of the way, starting Monaco held the page up for half a second at the moment the code arrived, so it now starts after the text is on screen.
+
+Two old bugs that could lose typing came up on the way and are fixed, each with tests that failed first: someone reconnecting with unsaved typing after a save they never heard about, when the file had been opened again meanwhile; and a deploy, where the new server trusted its older copy of a file over what the previous one was still saving.
+
 ## How it was checked
 
-- **Server:** 83 automated tests against Postgres, run on every push (CI).
+- **Server:** 146 automated tests against Postgres, run on every push (CI).
 - **Runner:** Go tests on Linux as root, in CI and locally, with cgroups, without cgroups, and in plain mode. They cover limits, signals, isolation, streaming, typing and cancelling.
 - **End to end:** the real server and the real runner container, 29 checks:
   - all 9 languages
@@ -165,8 +191,8 @@ Why it's heavier:
 
 ### To do on your side
 
-- [ ] **Switch on the keep-warm ping.** Have UptimeRobot or cron-job.org request `https://<your-api>/healthz` every 10 minutes. It's safe now that the idle judge makes no queries, so Neon can still suspend. See [Deployment](deployment.md).
-- [ ] **Move the server nearer to its users.** A health check from one client took about 260 ms although its nearest Cloudflare point answered in 33 ms, so the origin was far from it (`render.yaml` sets no region, and Render's default is Oregon). A free service in a region near the users would cut most of that from every edit. Render can't move a service: create a new one there, with the database in the same region.
+- [ ] **Keep-warm ping.** `KEEP_WARM=1` in `render.yaml` now makes the server ping its own `/healthz` every 10 minutes. It's safe now that the idle judge makes no queries, so Neon can still suspend. See [Deployment](deployment.md). If the service isn't managed by the Blueprint, set `KEEP_WARM=1` on it by hand.
+- [ ] **Move the server nearer to its users.** A health check from one client took about 260 ms although its nearest Cloudflare point answered in 33 ms, so the origin was far from it (`render.yaml` sets no region, and Render's default is Oregon). A free service in a region near the users would cut most of that from every edit. Render can't move a service: create a new one there, with the database in the same region. The API and the database are also in different regions today, about 50 to 70 ms per query; the steps are in [Deployment, "Where to host"](deployment.md#where-to-host).
 - [ ] **Deploy migration `3_file_state_vector` before the new server** (the GitHub Action does). Without the column, saving fails.
 - [ ] **Start a runner** to judge contests on your own machine and get the interactive terminal in production:
   1. run `runner token`
@@ -182,7 +208,6 @@ Why it's heavier:
 
 | Item | Why it's not done yet |
 |---|---|
-| `GET /workspaces/:id/bootstrap` (access, tree, session and extensions in one request) | Opening a room still makes several requests. Worth doing. |
 | File-tree cache and ETag | The tree is read asynchronously, but from disk on every request. |
 | Smoother restarts with ~30 people in one file | Nothing is lost, but a 0.1-CPU server lags for a while as everyone reconnects ([Load test](load-test.md#after-the-changes)). |
 | `packages/shared` holding the events protocol types | Each side still has its own copy of these types. |

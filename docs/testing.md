@@ -26,16 +26,19 @@ What it covers:
 
 | File | What it checks |
 |---|---|
-| `judge.test.ts` | Claiming the oldest submission atomically and never twice, scoring, stopping when a claim is lost, requeueing on shutdown and after a crash, **no database queries while idle**, and judging in batches (one call for many tests, a compile error failing the whole batch) |
+| `judge.test.ts` | Claiming the oldest submission atomically and never twice, scoring, stopping when a claim is lost, requeueing on shutdown and after a crash, **no database queries while idle**, and judging in batches (one call for many tests, a compile error failing the whole batch), and the finished submission sent to its submitter |
 | `execution.test.ts` | The Wandbox rate gate (judging's guaranteed share, cancellation, the waiting limit), input limits, a Piston reached through an ngrok-style tunnel and the extra files sent to it, and the batch harness: reading its output, turning each test into a verdict (TLE by CPU time, OLE, MLE, crashes), batch sizes |
 | `http.test.ts` | `/healthz` without database access, metrics access, auth messages, body limits, exact tab-switch counting under concurrent requests (exams and contests), exam log previews, session filtering |
-| `ws.test.ts` | Who may open which WebSocket, and blocks, removals and the end of a contest reaching editors that are already open |
-| `collab.test.ts` | The document server and autosave: edits not echoed to their author, read-only edits dropped, saving to disk and Postgres, the disk winning over stale content, a slow database not blocking the workspace or reverting newer edits, deletes not undone by a save in flight, and the last edits saved on shutdown |
+| `ws.test.ts` | Who may open which WebSocket, blocks, removals and the end of a contest reaching editors that are already open, and monitors not being able to load files the person hasn't opened |
+| `collab.test.ts` | The document server and autosave: edits not echoed to their author, read-only edits dropped, saving to disk and Postgres, the disk winning over stale content, a slow database not blocking the workspace or reverting newer edits, deletes not undone by a save in flight, and the last edits saved on shutdown; files and open tabs sent with the connection, old copies and offline typing returning after that, and the roles of a room set up while someone is connected |
 | `events.test.ts` | Who may subscribe to which events topic, and real actions (a block, a contest ending, an exam join) reaching the right subscribers |
 | `rooms.test.ts` | The room access cache: repeated checks answered from memory, and every role change seen immediately |
 | `runners.test.ts` | Runner agents (a fake one in the test): token checks, runs going to the least busy runner, languages no runner has, contests pinned to a runner, submissions waiting while it's offline and going back to the queue when it drops, a Wandbox contest staying on Wandbox, and the terminal's run socket (streamed output, typing, stopping) |
 | `sql.test.ts` | SQL problems' time limits: a query timed by its CPU use, runaway queries stopped (two at once) and the pool working again afterwards |
 | `workspace.test.ts` | Restoring a wiped workspace in size-limited batches, search (case, regular expressions, skipped folders and binary files), which files a multi-file run includes and who gets them, streamed downloads, refusing zip bombs |
+| `plain.test.ts` | Calls sent as plain text: they become the calls they stand for, malformed or oversized ones are refused, they can't be used to sign in or register, and they need no permission from the browser |
+| `enter.test.ts` | Joining a room answers with the workspace and session (and nothing for people who aren't in), file changes answer with the new tree and can open the file, and comments reach the control socket once a person is in |
+| `contest-enter.test.ts` | `POST /contests/enter`: participants get the problems with samples only, problems and submissions are held back from whoever may not see them, and submitting answers with the summary and allows one submission in flight |
 
 ## Checking the UI by hand
 
@@ -57,6 +60,10 @@ Click through this list after a change that touches the client, or before a rele
 - [ ] Put `utils.py` next to `main.py` and `import utils` from it: the run works, in the browser and after `runner server`. Same for JavaScript with `require('./utils')`.
 - [ ] Search (the magnifier in the activity bar): results appear as you type; Match case and Regex change them; choosing a result opens the file at that line.
 - [ ] Git panel: status, commit. Upload a zip and a folder; download the workspace and a folder.
+- [ ] Reload a room: the code shows before the editor is ready, in the same place the editor then takes.
+- [ ] Open a room by its link in a private window: first the waiting screen; after approval the files appear without a reload.
+- [ ] Open a file that wasn't open before: it appears at once.
+- [ ] Create a file: it opens, and the tree shows it.
 
 **Runners** (with a runner connected: [Runners](runner.md))
 - [ ] Run a Python file that calls `input()` after `runner server`: the prompt changes to `›`, typing a line reaches the program, Ctrl+D ends the input and Ctrl+C stops it. The last line says `on <runner name>`.
@@ -75,6 +82,8 @@ Click through this list after a change that touches the client, or before a rele
 - [ ] Submit a Python or C++ solution to a problem with several tests: it's judged in about the time of one or two runs. A solution with an infinite loop gets `TLE`, and one that prints a wrong answer on one test gets `WA` on that test only.
 - [ ] As the organizer, block a participant (their editor turns read-only), unblock, and end the contest (every editor turns read-only).
 - [ ] An SQL problem judges correctly.
+- [ ] Submit in a contest: the verdict appears without a reload.
+- [ ] Open the contest page: the problem shows before the editor is ready.
 
 **Live updates** (two windows side by side)
 - [ ] Contest: a submission's verdict appears without waiting, and its progress moves test by test; while it's queued, its place in line updates.
