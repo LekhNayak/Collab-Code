@@ -14,13 +14,13 @@ const roomId = () => `CR-${crypto.randomBytes(4).toString('hex')}`;
 const queries = () => metricsSnapshot().db.queriesTotal;
 
 describe('room access cache', () => {
-    it('answers repeated access checks from memory, and concurrent ones with a single query', async () => {
+    it('answers repeated access checks from memory, and concurrent ones with a single load', async () => {
         const id = roomId();
         await createRoom(id, { id: 'owner-1', name: 'Owner' }, 'WRITE');
 
         const first = queries();
         await Promise.all(Array.from({ length: 10 }, () => documentAccess(id, 'owner-1')));
-        expect(queries() - first).toBeLessThanOrEqual(1);
+        expect(queries() - first).toBeLessThanOrEqual(2); // the room and its members, side by side
 
         const before = queries();
         for (let i = 0; i < 20; i++) {

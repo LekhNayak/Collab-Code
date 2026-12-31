@@ -17,16 +17,21 @@
 
 import fs from 'fs';
 import path from 'path';
+import { EventEmitter, once } from 'events';
 import * as Y from 'yjs';
 import { setPersistence, docs, pendingFinalSaves } from './yws';
 import { gitService } from '../services/GitService';
 import * as store from '../services/WorkspaceStore';
 import { dbWritesDrained, inDbOrder, withLock } from './lock';
+import { inWorkspace } from './workspace';
+import { SessionService } from '../services/sessionService';
 import { cyrb53, decodeText, fromY, toY, type SavedMeta } from './text';
 import { metrics } from '../metrics';
 
 // Transaction origin for server-side changes that mirror the disk; they never mark files dirty
 export const DISK_ORIGIN = 'disk';
+// ...and for a returning client's state applied together with the choice between its copies and ours
+const RETURN_ORIGIN = 'return';
 
 const DOC_PREFIX = 'ws-';
 const FLUSH_WAIT_MS = 1000;
@@ -41,6 +46,12 @@ export const EDIT_MAX_BYTES = store.MAX_FILE_BYTES;
 // Total text a workspace's live document may hold. A reconnecting client sends the whole document in one
 // message, so this stays well under the WebSocket message limit (socket/index.ts).
 export const DOC_MAX_CHARS = Number(process.env.DOC_MAX_CHARS) || 12 * 1024 * 1024;
+
+// A workspace whose files fit in this is loaded whole when someone opens it, so switching files is instant. Larger ones
+// get the top of their tree. Small, because every open workspace holds this much in memory.
+const PRELOAD_BYTES = 128 * 1024;
+const PRELOAD_FILES = 50;
+const PRELOAD_LOOK_AT = 300; // files and folders, so a huge tree isn't walked to the end
 
 export const docNameFor = (ws: string) => DOC_PREFIX + ws;
 const workspaceOf = (docName: string) => (docName.startsWith(DOC_PREFIX) ? docName.slice(DOC_PREFIX.length) : null);
@@ -60,12 +71,14 @@ interface Written {
 interface DocState {
     ws: string;
     dirty: Set<string>;
+    edited: Set<string>; // files someone has typed in since they were loaded; the others are just what the disk had
     timer: NodeJS.Timeout | null;
     firstDirtyAt: number;
     retryMs: number;
     closed: boolean;
     written: Map<string, Written>;
     createdAt: number;
+    preloaded: boolean;
 }
 const states = new WeakMap<Y.Doc, DocState>();
 
@@ -87,10 +100,10 @@ function authorsOf(doc: Y.Doc): Uint8Array {
     return Y.encodeStateVector(vector);
 }
 
-// Does this document have every edit a saved version was made from? (Deletions aren't counted: at worst a line
-// someone deleted comes back, nothing is lost.)
-function hasSeen(doc: Y.Doc, authors: Uint8Array): boolean {
-    const have = Y.decodeStateVector(Y.encodeStateVector(doc));
+// Does a document (its state vector) have every edit a saved version was made from? (Deletions aren't counted: at worst
+// a line someone deleted comes back, nothing is lost.)
+function hasSeen(vector: Uint8Array, authors: Uint8Array): boolean {
+    const have = Y.decodeStateVector(vector);
     return [...Y.decodeStateVector(authors)].every(([client, clock]) => (have.get(client) ?? 0) >= clock);
 }
 
@@ -106,7 +119,7 @@ async function whichWins(doc: Y.Doc, state: DocState, p: string, abs: string): P
         return 'wait';
     }
     if (!authors) return 'disk';
-    if (hasSeen(doc, authors)) return 'editor';
+    if (hasSeen(Y.encodeStateVector(doc), authors)) return 'editor';
     return !state.closed && Date.now() - state.createdAt < RECONNECT_GRACE_MS ? 'wait' : 'disk';
 }
 
@@ -128,6 +141,14 @@ function remember(state: DocState, p: string, abs: string, h: string, committed:
 const liveDoc = (ws: string): Y.Doc | undefined => docs.get(docNameFor(ws));
 export const isLive = (ws: string) => docs.has(docNameFor(ws));
 
+const cameAlive = new EventEmitter().setMaxListeners(0); // by document name
+
+/** Resolves once the workspace's live document exists (someone's editor has connected), or when the time is up */
+export async function whenLive(ws: string, waitMs = 10_000): Promise<void> {
+    if (isLive(ws)) return;
+    await once(cameAlive, docNameFor(ws), { signal: AbortSignal.timeout(waitMs) }).catch(() => {});
+}
+
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 function readDisk(abs: string): { text: string; meta: SavedMeta } | null {
@@ -141,33 +162,34 @@ function readDisk(abs: string): { text: string; meta: SavedMeta } | null {
 const isHighSurrogate = (c: number) => c >= 0xd800 && c <= 0xdbff;
 const isLowSurrogate = (c: number) => c >= 0xdc00 && c <= 0xdfff;
 
-// Replaces a file's text in place (keeping editor bindings alive) with a minimal prefix/suffix edit
+// Turns a shared text into `text` in place (keeping editor bindings alive) with a minimal prefix/suffix edit
+function editText(ytext: Y.Text, text: string): void {
+    const cur = ytext.toString();
+    if (cur === text) return;
+    let start = 0;
+    const max = Math.min(cur.length, text.length);
+    while (start < max && cur.charCodeAt(start) === text.charCodeAt(start)) start++;
+    let endCur = cur.length;
+    let endNew = text.length;
+    while (endCur > start && endNew > start && cur.charCodeAt(endCur - 1) === text.charCodeAt(endNew - 1)) {
+        endCur--;
+        endNew--;
+    }
+    // Never split a surrogate pair — Yjs would replace both halves with U+FFFD
+    if (start > 0 && isHighSurrogate(cur.charCodeAt(start - 1))) start--;
+    if (endCur < cur.length && isLowSurrogate(cur.charCodeAt(endCur))) {
+        endCur++;
+        endNew++;
+    }
+    ytext.delete(start, endCur - start);
+    ytext.insert(start, text.slice(start, endNew));
+}
+
+// Brings a file in the document in line with the disk
 function replaceText(doc: Y.Doc, p: string, text: string, meta: SavedMeta): void {
-    const files = filesOf(doc);
     doc.transact(() => {
-        const ytext = files.get(p);
-        if (ytext) {
-            const cur = ytext.toString();
-            if (cur !== text) {
-                let start = 0;
-                const max = Math.min(cur.length, text.length);
-                while (start < max && cur.charCodeAt(start) === text.charCodeAt(start)) start++;
-                let endCur = cur.length;
-                let endNew = text.length;
-                while (endCur > start && endNew > start && cur.charCodeAt(endCur - 1) === text.charCodeAt(endNew - 1)) {
-                    endCur--;
-                    endNew--;
-                }
-                // Never split a surrogate pair — Yjs would replace both halves with U+FFFD
-                if (start > 0 && isHighSurrogate(cur.charCodeAt(start - 1))) start--;
-                if (endCur < cur.length && isLowSurrogate(cur.charCodeAt(endCur))) {
-                    endCur++;
-                    endNew++;
-                }
-                ytext.delete(start, endCur - start);
-                ytext.insert(start, text.slice(start, endNew));
-            }
-        }
+        const ytext = filesOf(doc).get(p);
+        if (ytext) editText(ytext, text);
         savedOf(doc).set(p, meta);
     }, DISK_ORIGIN);
 }
@@ -176,37 +198,105 @@ const typeId = (text: Y.Text) => Y.createRelativePositionFromTypeIndex(text, 0).
 
 // A client's state, sent as it connects, can bring its own copy of a file this document already has: it was away
 // while everyone left, and the file was loaded afresh since. Yjs would keep one of the two by random id. Theirs
-// stands only if it is the current text plus their own unsaved typing; otherwise the current one does.
+// stands only if it is the current text plus their own unsaved typing; otherwise the current one does, for now at least:
+// if nobody has typed in it since it was loaded, theirs may turn out to be the newer one (checkReturned).
 function applyClientState(doc: Y.Doc, update: Uint8Array, origin: unknown): void {
     const state = states.get(doc);
     const files = filesOf(doc);
-    const rivals: Array<{ p: string; text: string; meta?: SavedMeta }> = [];
+    const rivals: Array<{ p: string; text: string; meta?: SavedMeta; edited: boolean }> = [];
+    const returned: ReturnedCopy[] = [];
     if (state && files.size > 0) {
         const theirs = new Y.Doc();
         Y.applyUpdate(theirs, update);
         const complete = !theirs.store.pendingStructs;
+        const seen = Y.encodeStateVector(theirs);
         filesOf(theirs).forEach((other, p) => {
             const mine = files.get(p);
             if (!mine || Y.compareIDs(typeId(mine), typeId(other))) return;
             const current = mine.toString();
-            const builtOnCurrent = complete && savedOf(theirs).get(p)?.h === cyrb53(current);
-            rivals.push({ p, text: builtOnCurrent ? other.toString() : current, meta: savedOf(doc).get(p) });
+            const text = other.toString();
+            const edited = state.edited.has(p);
+            const base = complete ? savedOf(theirs).get(p)?.h : undefined; // the last saved version they know of
+            const builtOnCurrent = base === cyrb53(current);
+            rivals.push({
+                p,
+                text: builtOnCurrent ? text : current,
+                meta: savedOf(doc).get(p),
+                edited: edited || (builtOnCurrent && text !== current),
+            });
+            if (base && !builtOnCurrent && !edited) returned.push({ p, text, base, seen });
         });
         theirs.destroy();
     }
 
-    Y.applyUpdate(doc, update, origin);
-    if (!state || rivals.length === 0) return;
-
-    for (const { p, text, meta } of rivals) {
-        doc.transact(() => {
+    if (!state || rivals.length === 0) {
+        Y.applyUpdate(doc, update, origin);
+        return;
+    }
+    // In one step, so nobody sees the wrong copy for a moment
+    doc.transact(() => {
+        Y.applyUpdate(doc, update);
+        for (const { p, text, meta } of rivals) {
             files.set(p, new Y.Text(text)); // made after both, so it is the one everyone keeps
             if (meta) savedOf(doc).set(p, meta);
-        }, DISK_ORIGIN);
+        }
+    }, RETURN_ORIGIN);
+    for (const { p, text, meta, edited } of rivals) {
+        if (edited) state.edited.add(p);
+        else state.edited.delete(p);
         if (meta?.h === cyrb53(text)) state.dirty.delete(p);
         else state.dirty.add(p);
     }
     scheduleFlush(doc, state);
+    if (returned.length > 0) void settleReturned(doc, state, returned);
+}
+
+// Someone's own copy of a file, as they came back with it: the last saved version they know of, and every edit it has
+interface ReturnedCopy {
+    p: string;
+    text: string;
+    base: string;
+    seen: Uint8Array;
+}
+
+// Returning copies that don't build on the version loaded here, which nobody has typed in. Either could be the newer one:
+// a save they never heard about may be in it, or, in a deploy, the previous process may have saved more since it was
+// loaded. The database knows. Their typing goes in only if their copy has everything that was saved, and still only if
+// nobody has typed meanwhile.
+async function checkReturned(doc: Y.Doc, state: DocState, copies: ReturnedCopy[]): Promise<void> {
+    const { ws } = state;
+    await withLock(ws, async () => {
+        await store.ensureOnDisk(ws); // brings the disk up to date with the previous process
+        for (const { p, text, base, seen } of copies) {
+            const untouched = () => (state.edited.has(p) ? undefined : filesOf(doc).get(p));
+            const abs = gitService.resolveFilePath(ws, p);
+            const onDisk = readDisk(abs);
+            if (!onDisk || !untouched()) continue;
+            if (onDisk.meta.h !== savedOf(doc).get(p)?.h) {
+                replaceText(doc, p, onDisk.text, onDisk.meta);
+                state.written.delete(p);
+            }
+            if (cyrb53(text) === base) continue; // they typed nothing since that version
+            if (onDisk.meta.h !== base) {
+                const authors = await store.autosaveAuthors(ws, p, fs.readFileSync(abs));
+                if (!authors || !hasSeen(seen, authors)) continue;
+            }
+            const ytext = untouched();
+            if (ytext) doc.transact(() => editText(ytext, text)); // counts as typing, so it is saved
+        }
+    });
+}
+
+// Tries again if the database doesn't answer (it may be waking up): these copies are the only place that typing still is
+async function settleReturned(doc: Y.Doc, state: DocState, copies: ReturnedCopy[]): Promise<void> {
+    for (let attempt = 0; attempt < 6 && !state.closed; attempt++) {
+        try {
+            return await checkReturned(doc, state, copies);
+        } catch (err) {
+            console.error(`[Collab] Could not check a returning copy in ${state.ws}:`, err);
+        }
+        await sleep(1000 * 2 ** attempt);
+    }
 }
 
 function scheduleFlush(doc: Y.Doc, state: DocState): void {
@@ -371,29 +461,91 @@ async function flushDoc(doc: Y.Doc): Promise<boolean> {
     return commitToDb(doc, await writeDirtyToDisk(doc));
 }
 
+// The files at the top of the tree first, as many as fit the budget
+async function smallFiles(root: string): Promise<string[]> {
+    const found: string[] = [];
+    let bytes = 0;
+    let lookedAt = 0;
+    const folders = [root];
+    for (const folder of folders) { // grows while it runs
+        for (const entry of await fs.promises.readdir(folder, { withFileTypes: true })) {
+            if (++lookedAt > PRELOAD_LOOK_AT || found.length >= PRELOAD_FILES) return found;
+            const abs = path.join(folder, entry.name);
+            if (entry.isDirectory()) {
+                if (store.isPersistedPath(entry.name)) folders.push(abs);
+            } else if (entry.isFile()) {
+                const { size } = await fs.promises.stat(abs);
+                if (bytes + size > PRELOAD_BYTES) continue;
+                bytes += size;
+                found.push(path.relative(root, abs));
+            }
+        }
+    }
+    return found;
+}
+
+const sessions = new SessionService();
+
+// Loads what someone opening the workspace is likely to look at. Nothing they couldn't open one by one.
+async function preload(docName: string): Promise<void> {
+    const ws = workspaceOf(docName);
+    // After a restart, people who were in a room come back with what they typed meanwhile, and several copies of one file
+    // merge only while the document has none of its own. So load just what is asked for until they are back.
+    if (!ws || store.previousMayBeSaving()) return;
+    const load = (paths: string[]) => liveDoc(ws)?.transact(() => paths.forEach(p => {
+        try {
+            openFile(ws, p);
+        } catch {
+            // a file that just went, or a tab with a path that isn't one: the page hears why when it asks for it
+        }
+    }), DISK_ORIGIN); // one message for all of them
+
+    // The tabs this workspace had open are in the database; the small files, usually the same ones, needn't wait for it
+    const session = sessions.getSession(ws);
+    session.catch(() => {}); // reported below
+    await inWorkspace(ws, async () => {
+        const doc = liveDoc(ws);
+        const state = doc && states.get(doc);
+        const root = gitService.getWorkspacePath(ws);
+        if (!state || state.preloaded || !fs.existsSync(root)) return;
+        state.preloaded = true;
+        load(await smallFiles(root));
+    });
+    const tabs = (await session)?.openTabs;
+    if (Array.isArray(tabs) && tabs.length > 0) {
+        await inWorkspace(ws, () => load(tabs.filter(p => typeof p === 'string').slice(0, 20)));
+    }
+}
+
 export function initCollabPersistence(): void {
     setPersistence({
         applyClientState,
+        preload,
 
         // Called synchronously by yws.ts when a doc is created; must not throw
         bindState: (docName: string, doc: Y.Doc) => {
             try {
                 const ws = workspaceOf(docName);
                 if (!ws) return;
-                const state: DocState = { ws, dirty: new Set(), timer: null, firstDirtyAt: 0, retryMs: FLUSH_WAIT_MS, closed: false, written: new Map(), createdAt: Date.now() };
+                const state: DocState = { ws, dirty: new Set(), edited: new Set(), timer: null, firstDirtyAt: 0, retryMs: FLUSH_WAIT_MS, closed: false, written: new Map(), createdAt: Date.now(), preloaded: false };
                 states.set(doc, state);
+                cameAlive.emit(docName);
 
                 const files = filesOf(doc);
+                const typedIn = (p: string) => {
+                    state.dirty.add(p);
+                    state.edited.add(p);
+                };
                 files.observeDeep((events, tr) => {
                     if (tr.origin === DISK_ORIGIN) return;
                     for (const event of events) {
                         if (event.target === files) {
                             // Entries re-added by a client reconnecting with state from an earlier doc
                             event.changes.keys.forEach((change, key) => {
-                                if (change.action !== 'delete') state.dirty.add(key);
+                                if (change.action !== 'delete') typedIn(key);
                             });
                         } else if (typeof event.path[0] === 'string') {
-                            state.dirty.add(event.path[0]);
+                            typedIn(event.path[0]);
                         }
                     }
                     if (state.dirty.size > 0) scheduleFlush(doc, state);
@@ -515,6 +667,7 @@ export function detachPaths(ws: string, filePath: string): Array<{ path: string;
             files.delete(key);
             saved.delete(key);
             state?.dirty.delete(key);
+            state?.edited.delete(key);
             state?.written.delete(key);
         }
     }, DISK_ORIGIN);

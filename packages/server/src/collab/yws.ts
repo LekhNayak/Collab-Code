@@ -10,6 +10,7 @@
 //  - the final save when the last client leaves is tracked, so a shutdown waits for it instead of cutting it off
 //  - writes to each connection are batched in busy rooms (WSSharedDoc.hold)
 //  - a cap on live documents, so a burst of connections can't exhaust the memory of a small instance
+//  - a page opening the workspace gets everything with the connection, not after asking for it (setupWSConnection)
 //  - no LevelDB persistence and no HTTP callbacks (collab/persistence.ts does the saving)
 
 import * as Y from 'yjs';
@@ -31,12 +32,15 @@ const BATCH_ABOVE = 10;
 // Beyond this many documents in memory, new ones are refused with 1013 ("try again later"); clients retry
 const MAX_LIVE_DOCS = Number(process.env.MAX_LIVE_DOCS) || 300;
 
-export type DocConnection = WebSocket & { readOnly?: boolean };
+// hasEverything: this connection was sent the whole document when it opened (and every update since)
+export type DocConnection = WebSocket & { readOnly?: boolean; hasEverything?: boolean };
 
 export interface Persistence {
     bindState(docName: string, doc: WSSharedDoc): void;
     writeState(docName: string, doc: WSSharedDoc): Promise<void>;
     applyClientState(doc: WSSharedDoc, update: Uint8Array, origin: unknown): void;
+    /** Someone opens the workspace: loads its small files and the tabs they had open */
+    preload(docName: string): Promise<void>;
 }
 
 let persistence: Persistence | null = null;
@@ -121,6 +125,17 @@ function getYDoc(name: string): WSSharedDoc {
     return doc;
 }
 
+const NOTHING_NEW = Y.encodeStateAsUpdate(new Y.Doc());
+
+// A sync message carrying an update; as step 2 it also tells the client that it is up to date
+function syncMessage(type: typeof syncProtocol.messageYjsSyncStep2 | typeof syncProtocol.messageYjsUpdate, update: Uint8Array) {
+    const encoder = encoding.createEncoder();
+    encoding.writeVarUint(encoder, MESSAGE_SYNC);
+    encoding.writeVarUint(encoder, type);
+    encoding.writeVarUint8Array(encoder, update);
+    return encoding.toUint8Array(encoder);
+}
+
 // Sync step 2 (a client's whole state) and updates: the messages that change the document
 const changesDocument = (message: Uint8Array) => message[0] === MESSAGE_SYNC && message[1] !== syncProtocol.messageYjsSyncStep1;
 
@@ -136,6 +151,11 @@ function onMessage(conn: DocConnection, doc: WSSharedDoc, message: Uint8Array) {
                 if (message[1] === syncProtocol.messageYjsSyncStep2 && persistence) {
                     decoding.readVarUint(decoder); // the sync message's type
                     persistence.applyClientState(doc, decoding.readVarUint8Array(decoder), conn);
+                    break;
+                }
+                // "What am I missing?", asked before what it was sent on connecting arrived: nothing
+                if (message[1] === syncProtocol.messageYjsSyncStep1 && conn.hasEverything) {
+                    send(doc, conn, syncMessage(syncProtocol.messageYjsSyncStep2, NOTHING_NEW));
                     break;
                 }
                 encoding.writeVarUint(encoder, MESSAGE_SYNC);
@@ -186,8 +206,14 @@ function send(doc: WSSharedDoc, conn: DocConnection, message: Uint8Array) {
     }
 }
 
-/** Connects a WebSocket to the shared document `docName` */
-export function setupWSConnection(conn: DocConnection, docName: string) {
+/**
+ * Connects a WebSocket to the shared document `docName`.
+ *
+ * `opening`: a page is opening the workspace, so its own document is still empty. Normally a client first asks for the
+ * document, then for each file, and waits for every answer; this one is sent the document at once, then the files it is
+ * likely to show, and is told it is up to date when they are in.
+ */
+export function setupWSConnection(conn: DocConnection, docName: string, opening = false) {
     if (closing) {
         conn.close(1012, 'Server restarting'); // the client tries again, and reaches the next instance
         return;
@@ -236,6 +262,16 @@ export function setupWSConnection(conn: DocConnection, docName: string) {
         encoding.writeVarUint(awarenessEncoder, MESSAGE_AWARENESS);
         encoding.writeVarUint8Array(awarenessEncoder, awarenessProtocol.encodeAwarenessUpdate(doc.awareness, [...states.keys()]));
         send(doc, conn, encoding.toUint8Array(awarenessEncoder));
+    }
+
+    if (opening && persistence) {
+        conn.hasEverything = true; // what is there now, and from here on every update as it happens
+        send(doc, conn, syncMessage(syncProtocol.messageYjsUpdate, Y.encodeStateAsUpdate(doc)));
+        persistence.preload(docName)
+            .catch(err => console.error(`[Collab] Could not load files for ${docName}:`, err)) // the page asks for them itself
+            .finally(() => {
+                if (doc.conns.has(conn)) send(doc, conn, syncMessage(syncProtocol.messageYjsSyncStep2, NOTHING_NEW));
+            });
     }
 }
 

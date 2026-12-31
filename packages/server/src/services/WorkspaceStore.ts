@@ -62,8 +62,8 @@ export function isPersistedPath(p: string): boolean {
 
 const sha1 = (buf: Buffer) => crypto.createHash('sha1').update(buf).digest('hex');
 
-// Workspaces whose disk copy was checked against the DB in this process
-const checked = new Set<string>();
+// Workspaces whose disk copy was checked against the DB in this process, and when
+const checked = new Map<string, number>();
 // Workspaces known to have a Workspace row
 const rows = new Set<string>();
 
@@ -77,22 +77,48 @@ function hasFiles(dir: string): boolean {
     return fs.existsSync(dir) && fs.readdirSync(dir).length > 0;
 }
 
-// Restores files that exist in the DB but not on disk. Never deletes or overwrites anything.
-// Runs once per workspace per process, and again whenever the workspace folder has vanished.
+// In a deploy the previous process keeps serving the people connected to it for a minute or more after this one starts,
+// and keeps saving what they type. Until it is surely gone, the files on this disk can fall behind the database.
+const OVERLAP_MS = Number(process.env.DEPLOY_OVERLAP_MS ?? 3 * 60_000);
+const CLOCKS_DIFFER_MS = 60_000; // at most, between the two machines
+export const previousMayBeSaving = () => process.uptime() * 1000 < OVERLAP_MS;
+
+// During that time: the versions of files in the database that this process wrote, or has dealt with already. Any other
+// one is news from the previous process.
+const known = new Set<string>();
+const version = (ws: string, p: string, updatedAt: Date) => `${ws}${p}@${updatedAt.getTime()}`;
+
+// The updatedAt for a file this process is about to store
+function stamp(ws: string, p: string): Date {
+    const now = new Date();
+    if (previousMayBeSaving()) known.add(version(ws, p, now));
+    return now;
+}
+
+// Restores files that exist in the DB but not on disk. Never deletes anything, and overwrites only what the previous
+// process has saved since. Runs once per workspace per process and again whenever the workspace folder has vanished;
+// while the previous process may be saving, every call also looks at what changed since the last one.
 export async function ensureOnDisk(ws: string): Promise<void> {
     const dir = gitService.getWorkspacePath(ws);
-    if (checked.has(ws) && fs.existsSync(dir)) return;
+    const last = fs.existsSync(dir) ? checked.get(ws) : undefined;
+    if (last !== undefined && !previousMayBeSaving()) return;
 
-    const stored = await prisma.file.findMany({ where: { workspaceId: ws }, select: { path: true, size: true } });
+    const now = Date.now();
+    const stored = await prisma.file.findMany({
+        where: { workspaceId: ws, ...(last === undefined ? {} : { updatedAt: { gt: new Date(last - CLOCKS_DIFFER_MS) } }) },
+        select: { path: true, size: true, updatedAt: true },
+    });
 
     if (stored.length === 0) {
         // Nothing persisted yet: back-fill workspaces that predate persistence
-        if (hasFiles(dir)) await syncDiskToDb(ws);
-        checked.add(ws);
+        if (last === undefined && hasFiles(dir)) await syncDiskToDb(ws);
+        checked.set(ws, now);
         return;
     }
 
-    const missing = stored.filter(r => !fs.existsSync(gitService.resolveFilePath(ws, r.path)));
+    const missing = stored.filter(r => (last === undefined
+        ? !fs.existsSync(gitService.resolveFilePath(ws, r.path))
+        : !known.has(version(ws, r.path, r.updatedAt))));
     for (const batch of restoreBatches(missing)) {
         const chunk = await prisma.file.findMany({
             where: { workspaceId: ws, path: { in: batch } },
@@ -103,9 +129,10 @@ export async function ensureOnDisk(ws: string): Promise<void> {
             gitService.writeFileRaw(ws, f.path, buf);
         }
     }
+    if (previousMayBeSaving()) stored.forEach(r => known.add(version(ws, r.path, r.updatedAt)));
     if (missing.length > 0) console.log(`[Store] Restored ${missing.length} file(s) for ${ws} from the database`);
     rows.add(ws);
-    checked.add(ws);
+    checked.set(ws, now);
 }
 
 /** `authors` is passed by the editor's autosave only; any other write clears it */
@@ -118,7 +145,7 @@ export async function upsertFile(ws: string, filePath: string, buf: Buffer, auth
         return;
     }
     await ensureRow(ws);
-    const fields = { data: buf, sha1: sha1(buf), size: buf.length, stateVector: authors ? Buffer.from(authors) : null };
+    const fields = { data: buf, sha1: sha1(buf), size: buf.length, stateVector: authors ? Buffer.from(authors) : null, updatedAt: stamp(ws, p) };
     await prisma.file.upsert({
         where: { workspaceId_path: { workspaceId: ws, path: p } },
         create: { workspaceId: ws, path: p, name: path.posix.basename(p), type: 'FILE', ...fields },
@@ -158,7 +185,7 @@ export async function renamePrefix(ws: string, oldPath: string, newPath: string)
             const moved = to + m.path.slice(from.length);
             return prisma.file.update({
                 where: { id: m.id },
-                data: { path: moved, name: path.posix.basename(moved) },
+                data: { path: moved, name: path.posix.basename(moved), updatedAt: stamp(ws, moved) },
             });
         }));
     }
@@ -213,7 +240,7 @@ export async function syncDiskToDb(ws: string): Promise<{ persisted: number; ski
         const buf = fs.readFileSync(f.abs);
         const hash = sha1(buf);
         if (!existing.has(f.path)) {
-            creates.push({ workspaceId: ws, path: f.path, name: path.posix.basename(f.path), type: 'FILE', data: buf, sha1: hash, size: buf.length });
+            creates.push({ workspaceId: ws, path: f.path, name: path.posix.basename(f.path), type: 'FILE', data: buf, sha1: hash, size: buf.length, updatedAt: stamp(ws, f.path) });
         } else if (existing.get(f.path) !== hash) {
             updates.push({ path: f.path, data: buf, sha1: hash, size: buf.length });
         }
@@ -227,7 +254,7 @@ export async function syncDiskToDb(ws: string): Promise<{ persisted: number; ski
     for (let i = 0; i < updates.length; i += BATCH) {
         await prisma.$transaction(updates.slice(i, i + BATCH).map(u => prisma.file.update({
             where: { workspaceId_path: { workspaceId: ws, path: u.path } },
-            data: { data: u.data, sha1: u.sha1, size: u.size, stateVector: null },
+            data: { data: u.data, sha1: u.sha1, size: u.size, stateVector: null, updatedAt: stamp(ws, u.path) },
         })));
     }
     for (let i = 0; i < removed.length; i += BATCH) {
@@ -238,7 +265,7 @@ export async function syncDiskToDb(ws: string): Promise<{ persisted: number; ski
         console.log(`[Store] ${ws}: +${creates.length} ~${updates.length} -${removed.length} file(s) persisted` +
             (skipped.length ? `, ${skipped.length} too large to persist` : ''));
     }
-    checked.add(ws);
+    checked.set(ws, Date.now());
     return { persisted: keep.length, skipped };
 }
 

@@ -43,6 +43,10 @@ type RoomWithMembers = CollabRoom & { members: CollabMember[] };
 interface Conn {
     ws: WebSocket;
     userId: string;
+    /** Control sockets: the comment thread has been sent, or is being fetched */
+    hasComments?: boolean;
+    /** A comment was added or removed while it was being fetched */
+    staleComments?: boolean;
 }
 
 const controls = new Map<string, Set<Conn>>(); // room -> control sockets (presence + live updates)
@@ -99,7 +103,11 @@ function invalidateRoom(roomId: string) {
 function loadRoom(roomId: string): Promise<RoomWithMembers | null> {
     const hit = roomCache.get(roomId);
     if (hit && Date.now() - hit.at < ROOM_CACHE_TTL_MS) return hit.room;
-    const room = prisma.collabRoom.findUnique({ where: { id: roomId }, include: { members: true } });
+    // Asked side by side: `include: { members: true }` would make the second query wait for the first
+    const room = Promise.all([
+        prisma.collabRoom.findUnique({ where: { id: roomId } }),
+        prisma.collabMember.findMany({ where: { roomId } }),
+    ]).then(([found, members]) => found && { ...found, members });
     const entry = { at: Date.now(), room };
     roomCache.delete(roomId); // re-insert at the end: the oldest entries are evicted first
     roomCache.set(roomId, entry);
@@ -202,7 +210,28 @@ export async function refresh(roomId: string): Promise<void> {
         }
         (conn.ws as any).readOnly = RANK[role] < RANK.WRITE;
     }
-    for (const conn of controls.get(roomId) ?? []) send(conn.ws, { type: 'state', state: buildState(room, conn.userId) });
+    for (const conn of controls.get(roomId) ?? []) {
+        send(conn.ws, { type: 'state', state: buildState(room, conn.userId) });
+        if (effectiveRole(room, conn.userId)) void sendComments(roomId, conn);
+    }
+}
+
+// Once per connection, as soon as its person is in: the client then needn't ask
+async function sendComments(roomId: string, conn: Conn) {
+    if (conn.hasComments) return;
+    conn.hasComments = true;
+    try {
+        let comments: RoomComment[];
+        do {
+            // A list read before a change would undo, on arrival, what the client was told about it
+            conn.staleComments = false;
+            comments = await recentComments(roomId);
+        } while (conn.staleComments);
+        send(conn.ws, { type: 'comments', comments });
+    } catch (err) {
+        conn.hasComments = false; // the next refresh tries again
+        console.error('[Collab] Could not send the comments:', err);
+    }
 }
 
 function sendToUser(roomId: string, userId: string, message: unknown) {
@@ -212,7 +241,11 @@ function sendToUser(roomId: string, userId: string, message: unknown) {
 async function sendToMembers(roomId: string, message: unknown) {
     const room = await loadRoom(roomId);
     const active = new Set((room?.members ?? []).filter(m => m.status === 'ACTIVE').map(m => m.userId));
-    for (const conn of controls.get(roomId) ?? []) if (active.has(conn.userId)) send(conn.ws, message);
+    for (const conn of controls.get(roomId) ?? []) {
+        if (!active.has(conn.userId)) continue;
+        conn.staleComments = true;
+        send(conn.ws, message);
+    }
 }
 
 // ── Sockets ─────────────────────────────────────────────────────────────────
@@ -446,6 +479,10 @@ export type RoomComment = ReturnType<typeof toComment>;
 export async function listComments(roomId: string, userId: string): Promise<RoomComment[]> {
     const room = await mustLoad(roomId);
     if (!effectiveRole(room, userId)) throw new AccessError(403, 'Join the room to read its comments');
+    return recentComments(roomId);
+}
+
+async function recentComments(roomId: string): Promise<RoomComment[]> {
     const rows = await prisma.collabComment.findMany({ where: { roomId }, orderBy: { createdAt: 'desc' }, take: COMMENT_HISTORY });
     return rows.reverse().map(toComment);
 }

@@ -7,7 +7,10 @@ import { app } from '../src/app';
 import prisma from '../src/db';
 import { setupWebSocket } from '../src/socket/index';
 import { contestKey, examKey, socketsFor } from '../src/socket/registry';
-import { auth, createLiveContest, createUser, joinContest, waitFor } from './helpers';
+import { docNameFor } from '../src/collab/persistence';
+import { docs } from '../src/collab/yws';
+import { gitService } from '../src/services/GitService';
+import { auth, createLiveContest, createUser, joinContest, sleep, waitFor } from './helpers';
 
 let server: http.Server;
 let base: string;
@@ -111,6 +114,24 @@ describe('exam sockets', () => {
 });
 
 describe('contest sockets', () => {
+    it("doesn't let a monitor load files the participant hasn't opened", async () => {
+        const organizer = await createUser();
+        const p = await createUser();
+        const { contest } = await createLiveContest(organizer.user.id);
+        await joinContest(contest.id, p.user.id);
+        gitService.writeFileRaw(`${contest.code}__${p.user.id}`, 'A.py', Buffer.from('mine\n'));
+
+        const monitor = await connect(`/?mode=contest-monitor&contestId=${contest.id}&participantId=${p.user.id}&open=1&token=${organizer.token}`);
+        const doc = docs.get(docNameFor(`${contest.code}__${p.user.id}`))!;
+        await sleep(400);
+        expect(doc.getMap('files').size).toBe(0);
+
+        const own = await connect(`/${contest.code}?open=1&token=${p.token}`); // their own editor does
+        await waitFor(() => doc.getMap('files').has('/A.py'));
+        monitor.ws!.close();
+        own.ws!.close();
+    });
+
     it('enforces participant status, organizer actions and the end of the contest on open editors', async () => {
         const owner = await createUser();
         const a = await createUser();

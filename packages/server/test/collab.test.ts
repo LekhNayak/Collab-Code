@@ -8,12 +8,12 @@ import * as Y from 'yjs';
 import * as syncProtocol from 'y-protocols/sync';
 import * as encoding from 'lib0/encoding';
 import * as decoding from 'lib0/decoding';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // Database writes of files can be held back by a test, to look at what happens while one is in flight
 const gate = vi.hoisted(() => {
     process.env.RECONNECT_GRACE_MS = '3000'; // how long a restarted server waits for people to come back (20 s live)
-    return { hold: false, waiting: [] as Array<() => void> };
+    return { hold: false, waiting: [] as Array<() => void>, failChecks: 0 };
 });
 vi.mock('../src/services/WorkspaceStore', async importOriginal => {
     const original: any = await importOriginal();
@@ -22,6 +22,10 @@ vi.mock('../src/services/WorkspaceStore', async importOriginal => {
         upsertFile: async (...args: any[]) => {
             if (gate.hold) await new Promise<void>(resolve => gate.waiting.push(resolve));
             return original.upsertFile(...args);
+        },
+        autosaveAuthors: async (...args: any[]) => {
+            if (gate.failChecks-- > 0) throw new Error('the database is asleep');
+            return original.autosaveAuthors(...args);
         },
     };
 });
@@ -33,13 +37,13 @@ const release = () => {
 import { app } from '../src/app';
 import prisma from '../src/db';
 import { setupWebSocket } from '../src/socket/index';
-import { docNameFor, flushAll } from '../src/collab/persistence';
+import { docNameFor, flushAll, whenLive } from '../src/collab/persistence';
 import { docs, freezeAllDocuments, pendingFinalSaves } from '../src/collab/yws';
 import * as awarenessProtocol from 'y-protocols/awareness';
 import { WebsocketProvider } from 'y-websocket';
 import { stopPresenceEcho } from '../../client/src/collab/presenceEcho';
 import { gitService } from '../src/services/GitService';
-import { approveRequest, createRoom, joinRoom } from '../src/collab/rooms';
+import { approveRequest, createRoom, joinRoom, refresh } from '../src/collab/rooms';
 import { cyrb53 } from '../src/collab/text';
 import { auth, createUser, sleep, waitFor } from './helpers';
 
@@ -63,13 +67,16 @@ afterAll(async () => {
 
 const roomId = () => `CR-${crypto.randomBytes(4).toString('hex')}`;
 
-// A minimal y-websocket client: syncs a Y.Doc and counts the document updates the server sends it
-async function yClient(room: string, userToken = token, doc = new Y.Doc()) {
-    const ws = new WebSocket(`${base}/${room}?token=${userToken}`);
+// A minimal y-websocket client: syncs a Y.Doc and counts the document updates the server sends it.
+// `opening`: as a page opening the workspace connects
+async function yClient(room: string, userToken = token, doc = new Y.Doc(), opening = false) {
+    const ws = new WebSocket(`${base}/${room}?token=${userToken}${opening ? '&open=1' : ''}`);
     ws.binaryType = 'arraybuffer';
     let synced = false;
     let updatesReceived = 0;
+    let bytesReceived = 0;
     ws.on('message', (data: ArrayBuffer) => {
+        bytesReceived += data.byteLength;
         const decoder = decoding.createDecoder(new Uint8Array(data));
         if (decoding.readVarUint(decoder) !== 0) return; // awareness
         const encoder = encoding.createEncoder();
@@ -103,6 +110,7 @@ async function yClient(room: string, userToken = token, doc = new Y.Doc()) {
         files: doc.getMap<Y.Text>('files'),
         saved: doc.getMap<{ h: string }>('saved'),
         updates: () => updatesReceived,
+        bytes: () => bytesReceived,
         close: () => new Promise<void>(resolve => {
             ws.once('close', () => resolve());
             ws.close();
@@ -452,6 +460,120 @@ describe('after a restart', () => {
         });
     }
 
+    // A deploy: this server is up and has read the files, while the one it replaces goes on saving for its people
+    describe('while the previous server was still saving', () => {
+        // What is on this server's disk is then older than the database, whose row it didn't write
+        const staleDisk = async (room: string, content: string) => {
+            fs.writeFileSync(gitService.resolveFilePath(room, 'd.txt'), content);
+            await prisma.file.update({ where: { workspaceId_path: { workspaceId: room, path: '/d.txt' } }, data: { updatedAt: new Date() } });
+        };
+        // Alice types and it is saved; then she has to reconnect, here
+        const savedElsewhere = async (room: string) => {
+            const alice = await yClient(room);
+            const text = await openFile(room, alice, '/d.txt', 'start\n');
+            text.insert(text.length, 'typed during the deploy\n');
+            const full = 'start\ntyped during the deploy\n';
+            await waitFor(() => alice.saved.get('/d.txt')?.h === cyrb53(full), 8000);
+            alice.ws.terminate();
+            await serverForgets(room);
+            await staleDisk(room, 'start\n');
+            return { alice, text, full };
+        };
+        let uptime: ReturnType<typeof vi.spyOn>;
+        beforeEach(() => { uptime = vi.spyOn(process, 'uptime').mockReturnValue(0); });
+        afterEach(() => { uptime.mockRestore(); });
+
+        it('keeps what it saved, and what is typed next', async () => {
+            const room = roomId();
+            const { alice, text, full } = await savedElsewhere(room);
+            const back = await yClient(room, token, alice.doc);
+            text.insert(text.length, 'and after\n');
+            await waitFor(async () => (await dbContent(room, '/d.txt')) === full + 'and after\n', 12_000);
+            await sleep(1500);
+            expect(text.toString()).toBe(full + 'and after\n');
+            await back.close();
+        });
+
+        it('shows it to someone who opened the older file here', async () => {
+            const room = roomId();
+            const { alice, full } = await savedElsewhere(room);
+            const early = await yClient(room, token, undefined, true);
+            await request(app).post(`/git/open/${room}/d.txt`).set(auth(token)).expect(200);
+            await waitFor(() => early.files.has('/d.txt'));
+            const back = await yClient(room, token, alice.doc); // she typed nothing since
+            await waitFor(() => early.files.get('/d.txt')!.toString() === full, 12_000);
+            await sleep(1500);
+            back.files.get('/d.txt')!.insert(0, 'next ');
+            await waitFor(async () => (await dbContent(room, '/d.txt')) === 'next ' + full, 8000);
+            await back.close();
+            await early.close();
+        });
+
+        it("doesn't take its own earlier save, landing late, for the other server's", async () => {
+            const room = roomId();
+            const c = await yClient(room);
+            const text = await openFile(room, c, '/d.txt', 'v0');
+            const onDisk = () => fs.readFileSync(gitService.resolveFilePath(room, 'd.txt'), 'utf8');
+            gate.hold = true;
+            text.insert(2, ' v1');
+            await waitFor(() => gate.waiting.length === 1, 8000); // on disk; its database write is slow
+            text.insert(5, ' v2');
+            await waitFor(() => onDisk() === 'v0 v1 v2', 8000);
+            gate.waiting.shift()!(); // v1 reaches the database now, after v2 reached the disk
+            await waitFor(() => gate.waiting.length === 1, 8000); // and v2's write is next
+            expect(await dbContent(room, '/d.txt')).toBe('v0 v1');
+            await request(app).get(`/git/tree/${room}`).set(auth(token)).expect(200);
+            expect(onDisk()).toBe('v0 v1 v2');
+            release();
+            await waitFor(async () => (await dbContent(room, '/d.txt')) === 'v0 v1 v2', 8000);
+            await c.close();
+        });
+
+        it("doesn't bring back a file that was just deleted here", async () => {
+            const room = roomId();
+            const c = await yClient(room);
+            const text = await openFile(room, c, '/d.txt', 'v0');
+            text.insert(2, ' v1');
+            await waitFor(async () => (await dbContent(room, '/d.txt')) === 'v0 v1', 8000);
+            await c.close();
+            await serverForgets(room);
+            fs.unlinkSync(gitService.resolveFilePath(room, 'd.txt')); // a checkout; the database follows in a moment
+            const tree = await request(app).get(`/git/tree/${room}`).set(auth(token)).expect(200);
+            expect(tree.body).toEqual([]);
+        });
+
+        it("doesn't let a clean older copy undo what someone deleted", async () => {
+            const room = roomId();
+            const alice = await yClient(room);
+            await openFile(room, alice, '/d.txt', 'keep\nremove\n');
+            const bob = await yClient(room);
+            const bobText = await waitFor(() => bob.files.get('/d.txt'));
+            alice.ws.terminate();
+            bobText.delete(5, 7);
+            await waitFor(() => bob.saved.get('/d.txt')?.h === cyrb53('keep\n'), 8000);
+            await bob.close();
+            await serverForgets(room);
+            const carol = await yClient(room, token, undefined, true);
+            await request(app).post(`/git/open/${room}/d.txt`).set(auth(token)).expect(200);
+            await waitFor(() => carol.files.has('/d.txt'));
+            const back = await yClient(room, token, alice.doc);
+            await sleep(2500);
+            for (const c of [carol, back]) expect(c.files.get('/d.txt')!.toString()).toBe('keep\n');
+            expect(await dbContent(room, '/d.txt')).toBe('keep\n');
+            await back.close();
+            await carol.close();
+        });
+
+        it('gives a new page the newer file', async () => {
+            const room = roomId();
+            const { full } = await savedElsewhere(room);
+            const page = await yClient(room, token, undefined, true);
+            await request(app).post(`/git/open/${room}/d.txt`).set(auth(token)).expect(200);
+            expect((await waitFor(() => page.files.get('/d.txt'))).toString()).toBe(full);
+            await page.close();
+        });
+    });
+
     it('waits for the others to reconnect before treating a copy as old', async () => {
         const room = roomId();
         const a = await yClient(room);
@@ -476,6 +598,277 @@ describe('after a restart', () => {
         expect(aText.toString()).toBe('from a\nstart\nfrom b\n');
         await a2.close();
         await b2.close();
+    });
+});
+
+describe('opening a workspace', () => {
+    const write = (room: string, files: Record<string, string | Buffer>) =>
+        Object.entries(files).forEach(([p, content]) => gitService.writeFileRaw(room, p, Buffer.from(content as string)));
+
+    it('sends the small files and the open tabs with the connection, before the page asks for anything', async () => {
+        const room = roomId();
+        const big = 'b'.repeat(300 * 1024);
+        write(room, {
+            'main.py': 'main\n', 'src/deep/util.py': 'util\r\n', 'big.txt': big, 'other-big.txt': big,
+            'logo.png': Buffer.from([1, 0, 2]), 'node_modules/x/index.js': 'x', '.git/config': 'c',
+        });
+        const openTabs = ['/big.txt', '/missing.py', '../../secret', 7, '/main.py'];
+        await prisma.ideSession.create({ data: { id: room, owner: 'x', data: { id: room, openTabs } as any } });
+        const ws = new WebSocket(`${base}/${room}?token=${token}&open=1`); // it never sends a message
+        ws.binaryType = 'arraybuffer';
+        const doc = new Y.Doc();
+        let tabsWhenTold: string[] | null = null;
+        ws.on('message', (data: ArrayBuffer) => {
+            const decoder = decoding.createDecoder(new Uint8Array(data));
+            if (decoding.readVarUint(decoder) !== 0) return;
+            const type = syncProtocol.readSyncMessage(decoder, encoding.createEncoder(), doc, 'remote');
+            if (type === syncProtocol.messageYjsSyncStep2) tabsWhenTold ??= [...doc.getMap('files').keys()];
+        });
+        const files = doc.getMap<Y.Text>('files');
+        await waitFor(() => tabsWhenTold);
+        // told it is up to date once everything it is likely to show is in, and not before
+        expect([...tabsWhenTold!].sort()).toEqual(['/big.txt', '/main.py', '/src/deep/util.py']);
+        expect(files.get('/big.txt')!.toString()).toBe(big); // a tab is loaded whatever its size
+        await sleep(200);
+        expect(files.size).toBe(3);
+        expect(doc.getMap<any>('saved').get('/src/deep/util.py')).toMatchObject({ h: cyrb53('util\n'), crlf: true });
+        ws.terminate();
+    });
+
+    it("gives the next person everything too, typing that isn't saved yet included, and only once", async () => {
+        const room = roomId();
+        const content = 'line of text\n'.repeat(2000);
+        write(room, { 'main.py': content });
+        const a = await yClient(room, token, undefined, true);
+        const text = await waitFor(() => a.files.get('/main.py'));
+        text.insert(0, 'just typed\n');
+        await waitFor(() => docs.get(docNameFor(room))!.getMap<Y.Text>('files').get('/main.py')!.length === content.length + 11);
+
+        const b = await yClient(room, token, undefined, true); // like any client, it also asks what it is missing
+        expect(b.files.get('/main.py')?.toString()).toBe('just typed\n' + content);
+        await sleep(300);
+        expect(b.bytes()).toBeLessThan(content.length * 1.5);
+
+        // and from then on it is an ordinary connection, both ways
+        b.files.get('/main.py')!.insert(0, 'from b\n');
+        await waitFor(() => text.toString().startsWith('from b\njust typed\n'));
+        await waitFor(async () => (await dbContent(room, '/main.py'))?.startsWith('from b\njust typed\n'), 8000);
+        await a.close();
+        await b.close();
+    });
+
+    it('keeps to a small budget in a large workspace', async () => {
+        const room = roomId();
+        write(room, Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`dir${i % 4}/f${i}.txt`, 'x'.repeat(8 * 1024)])));
+        const c = await yClient(room, token, undefined, true);
+        await waitFor(() => c.files.size > 0);
+        await sleep(200);
+        expect(c.files.size).toBe(16); // 128 KB
+        await c.close();
+    });
+
+    it("loads nothing by itself just after a restart, while people are still coming back with what they typed", async () => {
+        const room = roomId();
+        write(room, { 'main.py': 'main\n' });
+        const uptime = vi.spyOn(process, 'uptime').mockReturnValue(0);
+        try {
+            const c = await yClient(room, token, undefined, true);
+            await sleep(300);
+            expect(c.files.size).toBe(0);
+            await request(app).post(`/git/open/${room}/main.py`).set(auth(token)).expect(200); // it asks, as before
+            await waitFor(() => c.files.has('/main.py'));
+            await c.close();
+        } finally {
+            uptime.mockRestore();
+        }
+    });
+
+    // Files that came along with the connection must be no more dangerous than files someone opened
+    for (const [order, oldId, newId] of [['lower', 5, 4_000_000_000], ['higher', 4_000_000_000, 5]] as const) {
+        const freshPage = async (room: string, name: string) => {
+            // the server document's id decides which copy Yjs keeps: set it as soon as the document exists
+            const live = whenLive(room).then(() => { docs.get(docNameFor(room))!.clientID = newId; });
+            const page = await yClient(room, token, undefined, true);
+            await live;
+            return { page, text: await waitFor(() => page.files.get(name)) };
+        };
+        const leaves = async (room: string, name: string) => {
+            const client = await yClient(room);
+            docs.get(docNameFor(room))!.clientID = oldId;
+            const text = await openFile(room, client, name, 'start\n');
+            client.ws.terminate();
+            await serverForgets(room);
+            return { client, text };
+        };
+
+        it(`keeps what someone typed offline when a page that opened meanwhile got the saved file (${order} id)`, async () => {
+            const room = roomId();
+            const alice = await leaves(room, '/f.txt');
+            alice.text.insert(alice.text.length, 'typed offline\n');
+            const { page } = await freshPage(room, '/f.txt');
+            const back = await yClient(room, token, alice.client.doc);
+            await waitFor(async () => (await dbContent(room, '/f.txt')) === 'start\ntyped offline\n', 8000);
+            expect(page.files.get('/f.txt')!.toString()).toBe('start\ntyped offline\n');
+            expect(back.files.get('/f.txt')!.toString()).toBe('start\ntyped offline\n');
+            await back.close();
+            await page.close();
+        });
+
+        it(`keeps the newer file when an old copy returns to a page that got it with the connection (${order} id)`, async () => {
+            const room = roomId();
+            const alice = await leaves(room, '/f.txt');
+            await request(app).put(`/git/file/${room}/f.txt`).set(auth(token)).send({ content: 'newer\n' }).expect(200);
+            const { page } = await freshPage(room, '/f.txt');
+            const back = await yClient(room, token, alice.client.doc);
+            await sleep(1800);
+            expect(page.files.get('/f.txt')!.toString()).toBe('newer\n');
+            expect(back.files.get('/f.txt')!.toString()).toBe('newer\n');
+            expect(await dbContent(room, '/f.txt')).toBe('newer\n');
+            await back.close();
+            await page.close();
+        });
+    }
+
+    // Alice drops out after a save she never heard about, and types on. A page opened meanwhile already has the saved file.
+    for (const [order, oldId, newId] of [['lower', 5, 4_000_000_000], ['higher', 4_000_000_000, 5]] as const) {
+        const unheardSave = async (room: string) => {
+            const alice = await yClient(room);
+            docs.get(docNameFor(room))!.clientID = oldId;
+            const text = await openFile(room, alice, '/f.txt', 'start\n');
+            gate.hold = true;
+            text.insert(text.length, 'saved\n');
+            await waitFor(() => gate.waiting.length > 0, 8000);
+            alice.ws.terminate();
+            release();
+            await waitFor(async () => (await dbContent(room, '/f.txt')) === 'start\nsaved\n', 8000);
+            await serverForgets(room);
+            text.insert(text.length, 'typed offline\n');
+            const live = whenLive(room).then(() => { docs.get(docNameFor(room))!.clientID = newId; });
+            const page = await yClient(room, token, undefined, true);
+            await live;
+            const pageText = await waitFor(() => page.files.get('/f.txt'));
+            expect(pageText.toString()).toBe('start\nsaved\n');
+            return { alice, page, pageText };
+        };
+
+        it(`keeps what she typed (${order} id)`, async () => {
+            const room = roomId();
+            const { alice, page } = await unheardSave(room);
+            const back = await yClient(room, token, alice.doc);
+            await waitFor(async () => (await dbContent(room, '/f.txt')) === 'start\nsaved\ntyped offline\n', 12_000);
+            expect(page.files.get('/f.txt')!.toString()).toBe('start\nsaved\ntyped offline\n');
+            expect(back.files.get('/f.txt')!.toString()).toBe('start\nsaved\ntyped offline\n');
+            await back.close();
+            await page.close();
+        });
+
+        it(`keeps what she typed though the database doesn't answer at first (${order} id)`, async () => {
+            const room = roomId();
+            const { alice, page } = await unheardSave(room);
+            gate.failChecks = 1;
+            const back = await yClient(room, token, alice.doc);
+            await waitFor(async () => (await dbContent(room, '/f.txt')) === 'start\nsaved\ntyped offline\n', 12_000);
+            expect(gate.failChecks).toBeLessThan(0); // it did fail, and was asked again
+            await back.close();
+            await page.close();
+        });
+
+        it(`keeps what the other page's person typed, if they did (${order} id)`, async () => {
+            const room = roomId();
+            const { alice, page, pageText } = await unheardSave(room);
+            pageText.insert(0, 'from the page\n');
+            await waitFor(async () => (await dbContent(room, '/f.txt')) === 'from the page\nstart\nsaved\n', 8000);
+            const back = await yClient(room, token, alice.doc);
+            await sleep(2500);
+            expect(page.files.get('/f.txt')!.toString()).toBe('from the page\nstart\nsaved\n');
+            expect(await dbContent(room, '/f.txt')).toBe('from the page\nstart\nsaved\n');
+            await back.close();
+            await page.close();
+        });
+
+        it(`never shows an older version, or loses typing to one, while finding out (${order} id)`, async () => {
+            const room = roomId();
+            const alice = await yClient(room);
+            docs.get(docNameFor(room))!.clientID = oldId;
+            const aliceText = await openFile(room, alice, '/f.txt', 'start\n');
+            const bob = await yClient(room);
+            const bobText = await waitFor(() => bob.files.get('/f.txt'));
+            alice.ws.terminate();
+            bobText.insert(bobText.length, 'from bob\n');
+            await waitFor(() => bob.saved.get('/f.txt')?.h === cyrb53('start\nfrom bob\n'), 8000);
+            bob.ws.terminate();
+            await serverForgets(room);
+            aliceText.insert(aliceText.length, 'from alice\n');
+            const live = whenLive(room).then(() => { docs.get(docNameFor(room))!.clientID = newId; });
+            const carol = await yClient(room, token, undefined, true);
+            await live;
+            await waitFor(() => carol.files.get('/f.txt')?.toString() === 'start\nfrom bob\n');
+
+            const seenByCarol = new Set<string>();
+            carol.doc.on('update', () => seenByCarol.add(carol.files.get('/f.txt')!.toString()));
+            const aliceBack = await yClient(room, token, alice.doc);
+            const bobBack = await yClient(room, token, bob.doc); // whose edits alice's copy lacks
+            await sleep(300);
+            carol.files.get('/f.txt')!.insert(0, 'from carol\n');
+            await waitFor(async () => (await dbContent(room, '/f.txt')) === 'from carol\nstart\nfrom bob\n', 8000);
+            await sleep(3500); // past the time the server gives others to come back
+            expect([...seenByCarol].every(t => t.includes('from bob\n'))).toBe(true);
+            for (const c of [carol, aliceBack, bobBack]) expect(c.files.get('/f.txt')!.toString()).toBe('from carol\nstart\nfrom bob\n');
+            expect(await dbContent(room, '/f.txt')).toBe('from carol\nstart\nfrom bob\n');
+            for (const c of [carol, aliceBack, bobBack]) await c.close();
+        });
+
+        it(`doesn't let her typing on an older version replace what someone else saved since (${order} id)`, async () => {
+            const room = roomId();
+            const alice = await yClient(room);
+            docs.get(docNameFor(room))!.clientID = oldId;
+            const aliceText = await openFile(room, alice, '/f.txt', 'start\n');
+            const bob = await yClient(room);
+            const bobText = await waitFor(() => bob.files.get('/f.txt'));
+            alice.ws.terminate();
+            bobText.insert(bobText.length, 'from bob\n');
+            await waitFor(async () => (await dbContent(room, '/f.txt')) === 'start\nfrom bob\n', 8000);
+            await bob.close();
+            await serverForgets(room);
+            aliceText.insert(aliceText.length, 'from alice\n');
+            const live = whenLive(room).then(() => { docs.get(docNameFor(room))!.clientID = newId; });
+            const page = await yClient(room, token, undefined, true);
+            await live;
+            await waitFor(() => page.files.get('/f.txt')?.toString() === 'start\nfrom bob\n');
+            const back = await yClient(room, token, alice.doc);
+            await sleep(4500); // past the time the server gives others to come back
+            await waitFor(() => back.files.get('/f.txt')!.toString() === 'start\nfrom bob\n', 8000);
+            expect(page.files.get('/f.txt')!.toString()).toBe('start\nfrom bob\n');
+            expect(await dbContent(room, '/f.txt')).toBe('start\nfrom bob\n');
+            await back.close();
+            await page.close();
+        });
+    }
+
+    it('applies the roles of a room set up while someone was already connected to it', async () => {
+        const room = roomId();
+        const [owner, stranger] = [await createUser(), await createUser()];
+        const early = await yClient(room, owner.token, undefined, true); // connects while its join is on the way
+        const other = await yClient(room, stranger.token, undefined, true);
+        const closed = new Promise<number>(resolve => other.ws.once('close', resolve));
+        await joinRoom(room, { id: owner.user.id, name: 'Owner' }); // the first to join a new room owns it
+        await refresh(room);
+        expect(await closed).toBe(4003);
+        expect(early.ws.readyState).toBe(WebSocket.OPEN);
+        await early.close();
+    });
+
+    it('lets a request wait for the document of someone who is still connecting', async () => {
+        const room = roomId();
+        const waiting = whenLive(room);
+        const c = await yClient(room, token, undefined, true);
+        await waiting;
+        expect(docs.has(docNameFor(room))).toBe(true);
+        await c.close();
+
+        const started = Date.now();
+        await whenLive(roomId(), 200); // nobody comes
+        expect(Date.now() - started).toBeLessThan(2000);
     });
 });
 

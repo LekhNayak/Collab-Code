@@ -37,7 +37,7 @@ export const setupWebSocket = (server: Server) => {
     });
 
     wss.on('connection', (ws: any, req: any, socketConfig: any) => {
-        const { docName, isReadOnly, collab, kind, registryKey, events, run } = socketConfig as any;
+        const { docName, isReadOnly, collab, kind, registryKey, events, run, opening } = socketConfig as any;
         metrics.wsOpened(kind);
         ws.on('close', () => metrics.wsClosed(kind));
 
@@ -64,7 +64,7 @@ export const setupWebSocket = (server: Server) => {
         ws.readOnly = !!isReadOnly;
         if (collab) attachDocSocket(ws, collab.roomId, collab.userId, !!isReadOnly);
         if (registryKey) registerDocSocket(registryKey, ws);
-        setupWSConnection(ws, docName);
+        setupWSConnection(ws, docName, opening);
     });
 
     server.on('upgrade', async (request, socket, head) => {
@@ -100,6 +100,9 @@ export const setupWebSocket = (server: Server) => {
             let collab: { roomId: string; userId: string; control?: boolean } | undefined;
             let kind = 'collab';                    // for metrics
             let registryKey: string | undefined;    // exam/contest sockets a block or the contest end can reach
+            // The page is opening the workspace, not reconnecting. Ignored for monitors, which only watch: opening
+            // loads files into the document.
+            const opening = url.searchParams.has('open') && !mode;
 
             // The events socket needs only the token; topics are authorized one by one when subscribed.
             // Checked before everything else: its path (/_/events) isn't a room id.
@@ -119,7 +122,10 @@ export const setupWebSocket = (server: Server) => {
 
             if (mode === 'admin-monitor' || pathRoomId.startsWith('EX-')) {
                 // Exam modes need the real user (role, exam session); collab only needs the token
-                const user = await prisma.user.findUnique({ where: { id: decoded.id } });
+                const [user, room] = await Promise.all([
+                    prisma.user.findUnique({ where: { id: decoded.id } }),
+                    mode === 'admin-monitor' ? null : prisma.room.findFirst({ where: { name: pathRoomId } }),
+                ]);
                 if (!user) {
                     return refuse(401, 'Unauthorized');
                 }
@@ -147,23 +153,24 @@ export const setupWebSocket = (server: Server) => {
                     kind = 'admin-monitor';
                 } else {
                     // ── EXAM mode: student or admin entering an exam room ──
-                    const room = await prisma.room.findFirst({ where: { name: pathRoomId } });
                     if (!room || room.type !== 'EXAM') {
                         console.error(`[WS] Room not found or not EXAM: ${pathRoomId}`);
                         return refuse(404, 'Not Found');
                     }
 
-                    const exam = await prisma.exam.findUnique({ where: { id: room.examId as string } });
+                    const [exam, session] = await Promise.all([
+                        prisma.exam.findUnique({ where: { id: room.examId as string } }),
+                        prisma.examSession.findFirst({
+                            orderBy: { startTime: 'asc' }, // a student can have duplicate sessions (no unique key); always use the oldest
+                            where: { examId: room.examId as string, userId: user.id }
+                        }),
+                    ]);
                     if (!exam) {
                         return refuse(404, 'Not Found');
                     }
 
                     if ((user as any).role !== 'ADMIN') {
                         // Auto-create session if needed
-                        const session = await prisma.examSession.findFirst({
-                            orderBy: { startTime: 'asc' }, // a student can have duplicate sessions (no unique key); always use the oldest
-                            where: { examId: exam.id, userId: user.id }
-                        });
                         if (!session) {
                             await prisma.examSession.create({
                                 data: { examId: exam.id, userId: user.id, status: 'ACTIVE' }
@@ -197,15 +204,15 @@ export const setupWebSocket = (server: Server) => {
                 kind = 'contest-monitor';
             } else if (pathRoomId.startsWith('CT-')) {
                 // ── CONTEST: a participant's own workspace; editable only while the contest is live ──
-                const contest = await prisma.contest.findUnique({ where: { code: pathRoomId } });
+                const [contest, participant] = await Promise.all([
+                    prisma.contest.findUnique({ where: { code: pathRoomId } }),
+                    prisma.contestParticipant.findFirst({ where: { userId: String(decoded.id), contest: { code: pathRoomId } } }),
+                ]);
                 if (!contest) {
                     return refuse(404, 'Not Found');
                 }
                 const phase = phaseOf(contest);
                 if (contest.ownerId !== decoded.id) {
-                    const participant = await prisma.contestParticipant.findUnique({
-                        where: { contestId_userId: { contestId: contest.id, userId: String(decoded.id) } },
-                    });
                     const allowed = participant
                         && (phase === 'LIVE' ? participant.status === 'ACTIVE' : phase === 'ENDED' && participant.status !== 'REMOVED');
                     if (!allowed) {
@@ -237,13 +244,12 @@ export const setupWebSocket = (server: Server) => {
                     kind = 'collab-control';
                 } else {
                     const access = await documentAccess(pathRoomId, userId);
-                    if (access) {
-                        if (!access.allowed) {
-                            return refuse(403, 'Forbidden');
-                        }
-                        isReadOnly = access.readOnly;
-                        collab = { roomId: pathRoomId, userId };
+                    if (access && !access.allowed) {
+                        return refuse(403, 'Forbidden');
                     }
+                    isReadOnly = !!access?.readOnly;
+                    // Registered even if nobody has set the room up yet: once someone does, its roles apply here too
+                    collab = { roomId: pathRoomId, userId };
                 }
             }
 
@@ -252,7 +258,7 @@ export const setupWebSocket = (server: Server) => {
             }
 
             wss.handleUpgrade(request, socket, head, (ws) => {
-                wss.emit('connection', ws, request, { docName, isReadOnly, collab, kind, registryKey });
+                wss.emit('connection', ws, request, { docName, isReadOnly, collab, kind, registryKey, opening });
             });
         } catch (err: any) {
             console.error('[WS Upgrade] Error:', err.message);
