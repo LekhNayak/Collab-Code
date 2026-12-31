@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Router, type Request } from 'express';
 import fs from 'fs';
 import multer from 'multer';
 import { Prisma } from '@prisma/client';
@@ -7,7 +7,7 @@ import prisma from '../db';
 import { gitService } from '../services/GitService';
 import * as store from '../services/WorkspaceStore';
 import { inWorkspace, persist } from '../collab/workspace';
-import { openFile } from '../collab/persistence';
+import { openFile, whenLive } from '../collab/persistence';
 import { contestRunLimiter, contestSubmitLimiter, contestEventLimiter } from '../middleware/rateLimiter';
 import {
     runForJudge, runBatchForJudge, canBatch, judgeBackend, PISTON_MAX_RUN_MS, executionBacklog, type JudgeRun,
@@ -16,7 +16,7 @@ import {
 import { runnerHub } from '../services/execution/runnerHub';
 import {
     HttpError, handle, requireAccount, loadOwned, loadAccess, assertCanCompete, assertCanSeeProblems,
-    phaseOf, contestWorkspaceId, withUniqueCode,
+    problemsDenial, phaseOf, contestWorkspaceId, withUniqueCode,
 } from '../services/contest/access';
 import { CONTEST_LANGUAGES, allowedLanguages, problemLanguage, solutionPath } from '../services/contest/languages';
 import {
@@ -193,11 +193,29 @@ function parseTest(body: any, partial: boolean) {
     return data;
 }
 
-async function problemOf(contest: Contest, problemId: unknown) {
-    const problem = await prisma.problem.findFirst({ where: { id: String(problemId ?? ''), contestId: contest.id } });
+const findProblem = (contestId: string, problemId: unknown) =>
+    prisma.problem.findFirst({ where: { id: String(problemId ?? ''), contestId } });
+
+function found(problem: Problem | null): Problem {
     if (!problem) throw new HttpError(404, 'Problem not found');
     return problem;
 }
+
+const problemOf = async (contest: Contest, problemId: unknown) => found(await findProblem(contest.id, problemId));
+
+// What a submission looks like in a list, and as the answer to submitting
+const SUBMISSION_SUMMARY = {
+    id: true, problemId: true, language: true, status: true, verdict: true,
+    passed: true, total: true, score: true, createdAt: true, finishedAt: true,
+} satisfies Prisma.SubmissionSelect;
+
+const ownSubmissions = (contestId: string, userId: string, problemId?: string) =>
+    prisma.submission.findMany({
+        where: { contestId, userId, ...(problemId ? { problemId } : {}) },
+        orderBy: { createdAt: 'desc' },
+        take: 50,
+        select: SUBMISSION_SUMMARY,
+    });
 
 // Marks a problem's tests as changed (the judge reads tests fresh for every submission)
 const touchProblem = (problemId: string) => prisma.problem.update({ where: { id: problemId }, data: { updatedAt: new Date() } });
@@ -268,26 +286,26 @@ router.get('/mine', handle(async (req, res) => {
     });
 }));
 
-// Contest landing info by code (lobby). Works for guests too, so they're told to log in.
-router.get('/resolve/:code', handle(async (req, res) => {
+// The lobby's view of a contest found by its code, and what the caller is to it
+async function resolveContest(req: Request, rawCode: unknown) {
     const user = (req as any).user;
-    const contest = await prisma.contest.findUnique({
-        where: { code: String(req.params.code).trim().toUpperCase() },
-        include: { owner: { select: { username: true } }, _count: { select: { problems: true, participants: true } } },
-    });
-    if (!contest) throw new HttpError(404, 'No contest with this code');
+    const code = String(rawCode ?? '').trim().toUpperCase();
     const isGuest = !user?.id || String(user.id).startsWith('guest-');
-    const participant = isGuest
-        ? null
-        : await prisma.contestParticipant.findUnique({ where: { contestId_userId: { contestId: contest.id, userId: user.id } } });
-    res.json({
+    const [contest, organizer, participant] = await Promise.all([
+        prisma.contest.findUnique({ where: { code }, include: { _count: { select: { problems: true, participants: true } } } }),
+        prisma.user.findFirst({ where: { ownedContests: { some: { code } } }, select: { username: true } }),
+        isGuest ? null : prisma.contestParticipant.findFirst({ where: { userId: user.id, contest: { code } } }),
+    ]);
+    if (!contest) throw new HttpError(404, 'No contest with this code');
+    const isOwner = !isGuest && contest.ownerId === user.id;
+    const answer = {
         contest: {
             ...contestSummary(contest),
-            organizer: contest.owner.username,
+            organizer: organizer?.username,
             problemCount: contest._count.problems,
             participantCount: contest._count.participants,
         },
-        isOwner: !isGuest && contest.ownerId === user.id,
+        isOwner,
         isGuest,
         participant: participant && {
             status: participant.status,
@@ -295,7 +313,23 @@ router.get('/resolve/:code', handle(async (req, res) => {
             blockedReason: participant.blockedReason,
         },
         serverNow: serverNow(),
-    });
+    };
+    // userId is only meaningful when the caller isn't a guest
+    return { contest, userId: user?.id as string, isOwner, isGuest, participant, answer };
+}
+
+// Contest landing info by code (lobby). Works for guests too, so they're told to log in.
+router.get('/resolve/:code', handle(async (req, res) => {
+    res.json((await resolveContest(req, req.params.code)).answer);
+}));
+
+// The lobby answer and, for whoever may see the problems, everything the contest page needs, in one request
+router.post('/enter', handle(async (req, res) => {
+    const { contest, userId, isOwner, isGuest, participant, answer } = await resolveContest(req, req.body?.code);
+    const access = { isOwner, participant: isOwner ? null : participant, phase: phaseOf(contest) };
+    if (isGuest || problemsDenial(access)) return res.json(answer);
+    const [problems, submissions] = await Promise.all([problemList(contest), ownSubmissions(contest.id, userId)]);
+    res.json({ ...answer, ...problems, submissions });
 }));
 
 // ─── Organizer: settings, schedule, problems, tests ──────────────────────────
@@ -633,19 +667,21 @@ router.post('/:id/join', handle(async (req, res) => {
 }));
 
 // Problems with their sample tests only; hidden tests never leave the server
-router.get('/:id/problems', handle(async (req, res) => {
-    const access = await loadAccess(req, req.params.id);
-    assertCanSeeProblems(access);
-    const problems = await prisma.problem.findMany({
-        where: { contestId: access.contest.id },
-        orderBy: { index: 'asc' },
-        include: {
-            tests: { where: { isSample: true }, orderBy: { order: 'asc' }, select: { id: true, input: true, expectedOutput: true } },
-            _count: { select: { tests: true } },
-        },
-    });
+async function problemList(contest: Contest) {
+    const [problems, samples] = await Promise.all([
+        prisma.problem.findMany({
+            where: { contestId: contest.id },
+            orderBy: { index: 'asc' },
+            include: { _count: { select: { tests: true } } },
+        }),
+        prisma.testCase.findMany({
+            where: { isSample: true, problem: { contestId: contest.id } },
+            orderBy: { order: 'asc' },
+            select: { id: true, problemId: true, input: true, expectedOutput: true },
+        }),
+    ]);
     // The reference query (sqlSolution) never leaves the server
-    res.json({
+    return {
         problems: await Promise.all(problems.map(async p => ({
             id: p.id,
             index: p.index,
@@ -657,7 +693,7 @@ router.get('/:id/problems', handle(async (req, res) => {
             kind: p.kind,
             ...(p.kind === 'SQL' ? { sqlSchema: p.sqlSchema, orderMatters: p.sqlOrderMatters } : {}),
             samples: p.kind === 'SQL'
-                ? await Promise.all(p.tests.map(async t => {
+                ? await Promise.all(samples.filter(t => t.problemId === p.id).map(async t => {
                     const tables = await sampleTables(p, t);
                     return {
                         input: t.input,
@@ -667,19 +703,24 @@ router.get('/:id/problems', handle(async (req, res) => {
                         expected: clipTable(parseSqlTable(t.expectedOutput)),
                     };
                 }))
-                : p.tests.map(t => ({ input: t.input, expectedOutput: t.expectedOutput })),
+                : samples.filter(t => t.problemId === p.id).map(t => ({ input: t.input, expectedOutput: t.expectedOutput })),
             testCount: p._count.tests,
         }))),
-        judge: { backend: contestBackend(access.contest) },
-        serverNow: serverNow(),
-    });
+        judge: { backend: contestBackend(contest) },
+    };
+}
+
+router.get('/:id/problems', handle(async (req, res) => {
+    const access = await loadAccess(req, req.params.id);
+    assertCanSeeProblems(access);
+    res.json({ ...await problemList(access.contest), serverNow: serverNow() });
 }));
 
 // Loads the caller's file for a problem into their live editor doc, creating it from the language
 // template the first time. After the contest ends, existing files can still be opened (read-only).
 router.post('/:id/open', handle(async (req, res) => {
-    const access = await loadAccess(req, req.params.id);
-    const problem = await problemOf(access.contest, req.body?.problemId);
+    const [access, row] = await Promise.all([loadAccess(req, req.params.id), findProblem(req.params.id, req.body?.problemId)]);
+    const problem = found(row);
     const language = languageFor(access.contest, problem, req.body?.language);
     let canCreate = true;
     if (!access.isOwner) {
@@ -689,12 +730,16 @@ router.post('/:id/open', handle(async (req, res) => {
 
     const workspaceId = contestWorkspaceId(access.contest, access.user.id);
     const filePath = solutionPath(problem.index, language);
+    await whenLive(workspaceId); // the page calls this while its editor is still connecting
     const result = await inWorkspace(workspaceId, async () => {
         const abs = gitService.resolveFilePath(workspaceId, filePath);
         if (!fs.existsSync(abs)) {
             if (!canCreate) throw new HttpError(404, 'No code was written for this problem in this language');
             gitService.writeFile(workspaceId, filePath, language.template);
+            // Into the editor first, so it isn't waiting for the database
+            const opened = openFile(workspaceId, filePath);
             await persist(workspaceId, () => store.upsertFile(workspaceId, filePath, Buffer.from(language.template, 'utf-8')));
+            return opened;
         }
         return openFile(workspaceId, filePath);
     });
@@ -704,9 +749,9 @@ router.post('/:id/open', handle(async (req, res) => {
 
 // Run against the sample tests, or with custom input. Not stored and not scored.
 router.post('/:id/run', contestRunLimiter, handle(async (req, res) => {
-    const access = await loadAccess(req, req.params.id);
+    const [access, row] = await Promise.all([loadAccess(req, req.params.id), findProblem(req.params.id, req.body?.problemId)]);
     assertCanCompete(access);
-    const problem = await problemOf(access.contest, req.body?.problemId);
+    const problem = found(row);
     const { code, language } = validateSubmission(access.contest, problem, req.body);
     if (problem.kind === 'SQL') return res.json(await runSqlForParticipant(problem, code, req.body));
     const backend = sampleBackend(access.contest);
@@ -825,17 +870,21 @@ async function runSqlForParticipant(problem: Problem, code: string, body: any) {
 }
 
 router.post('/:id/submit', contestSubmitLimiter, handle(async (req, res) => {
-    const access = await loadAccess(req, req.params.id);
+    const user = requireAccount(req);
+    const problemId = String(req.body?.problemId ?? '');
+    const [access, row, testCount, inFlight] = await Promise.all([
+        loadAccess(req, req.params.id),
+        findProblem(req.params.id, problemId),
+        prisma.testCase.count({ where: { problemId } }),
+        prisma.submission.count({
+            where: { contestId: req.params.id, userId: user.id, status: { in: ['QUEUED', 'RUNNING'] } },
+        }),
+    ]);
     assertCanCompete(access);
-    const problem = await problemOf(access.contest, req.body?.problemId);
+    const problem = found(row);
     const { code, language } = validateSubmission(access.contest, problem, req.body);
-    const testCount = await prisma.testCase.count({ where: { problemId: problem.id } });
     if (testCount === 0) throw new HttpError(400, 'This problem has no test cases yet');
-
     // One submission at a time per person keeps the shared judge fair
-    const inFlight = await prisma.submission.count({
-        where: { contestId: access.contest.id, userId: access.user.id, status: { in: ['QUEUED', 'RUNNING'] } },
-    });
     if (inFlight > 0) throw new HttpError(429, 'Your previous submission is still being judged');
 
     const submission = await prisma.submission.create({
@@ -847,29 +896,18 @@ router.post('/:id/submit', contestSubmitLimiter, handle(async (req, res) => {
             code,
             total: testCount,
         },
+        select: SUBMISSION_SUMMARY,
     });
     pumpJudge();
     contestAdminChanged(access.contest.id, 'submissions');
-    res.status(201).json({ id: submission.id, status: submission.status, createdAt: submission.createdAt });
+    res.status(201).json(submission);
 }));
 
 // The caller's own submissions (newest first)
 router.get('/:id/submissions', handle(async (req, res) => {
     const access = await loadAccess(req, req.params.id);
     if (!access.isOwner && !access.participant) throw new HttpError(403, 'Join the contest first');
-    const submissions = await prisma.submission.findMany({
-        where: {
-            contestId: access.contest.id,
-            userId: access.user.id,
-            ...(req.query.problem ? { problemId: String(req.query.problem) } : {}),
-        },
-        orderBy: { createdAt: 'desc' },
-        take: 50,
-        select: {
-            id: true, problemId: true, language: true, status: true, verdict: true,
-            passed: true, total: true, score: true, createdAt: true, finishedAt: true,
-        },
-    });
+    const submissions = await ownSubmissions(access.contest.id, access.user.id, req.query.problem ? String(req.query.problem) : undefined);
     res.json({ submissions, serverNow: serverNow() });
 }));
 
@@ -900,13 +938,15 @@ router.post('/:id/submissions/:sid/rejudge', handle(async (req, res) => {
 }));
 
 router.get('/:id/leaderboard', handle(async (req, res) => {
-    const access = await loadAccess(req, req.params.id);
+    const [access, problems] = await Promise.all([
+        loadAccess(req, req.params.id),
+        prisma.problem.findMany({
+            where: { contestId: req.params.id },
+            orderBy: { index: 'asc' },
+            select: { id: true, index: true, title: true, points: true },
+        }),
+    ]);
     if (!access.isOwner && !access.participant) throw new HttpError(403, 'Join the contest first');
-    const problems = await prisma.problem.findMany({
-        where: { contestId: access.contest.id },
-        orderBy: { index: 'asc' },
-        select: { id: true, index: true, title: true, points: true },
-    });
     const hidden = !access.isOwner && access.contest.leaderboard === 'AFTER_END' && access.phase !== 'ENDED';
     if (hidden) return res.json({ hidden: true, problems, rows: [], serverNow: serverNow() });
     res.json({ hidden: false, problems, rows: await getLeaderboard(access.contest), serverNow: serverNow() });

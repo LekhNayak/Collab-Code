@@ -5,6 +5,7 @@
 import fs from 'fs';
 import path from 'path';
 import prisma from '../db';
+import { withLock } from '../collab/lock';
 
 export interface SessionExtension {
     extensionId: string;
@@ -58,6 +59,13 @@ export class SessionService {
             updatedAt: new Date().toISOString(),
         };
         return this.write(session);
+    }
+
+    // ---- The saved one, or a new one ----
+    // One at a time per id, so people arriving together share one session. (Workspace ids have no ':'.)
+    openSession(id: string, name: string, owner: string): Promise<Session> {
+        return withLock(`session:${id}`, async () => (await this.getSession(id))
+            ?? this.createSession(name || `Session ${new Date().toLocaleDateString()}`, id, id, owner || 'anonymous'));
     }
 
     // ---- Get by ID ----

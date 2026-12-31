@@ -77,12 +77,13 @@ export interface ContestAccess {
 
 export async function loadAccess(req: Request, id: string): Promise<ContestAccess> {
     const user = requireAccount(req);
-    const contest = await findContest(id);
+    // Both keys are known already: one round trip instead of two
+    const [contest, row] = await Promise.all([
+        findContest(id),
+        prisma.contestParticipant.findUnique({ where: { contestId_userId: { contestId: id, userId: user.id } } }),
+    ]);
     const isOwner = contest.ownerId === user.id;
-    const participant = isOwner
-        ? null
-        : await prisma.contestParticipant.findUnique({ where: { contestId_userId: { contestId: id, userId: user.id } } });
-    return { contest, user, isOwner, participant, phase: phaseOf(contest) };
+    return { contest, user, isOwner, participant: isOwner ? null : row, phase: phaseOf(contest) };
 }
 
 // Participants may work on problems only while the contest is live and they're in good standing.
@@ -99,11 +100,18 @@ export function assertCanCompete(access: ContestAccess) {
 }
 
 // Problems are visible to participants once the contest starts (and stay visible afterwards)
+// Why the caller may not see them, or null when they may
+export function problemsDenial(access: Pick<ContestAccess, 'isOwner' | 'participant' | 'phase'>): string | null {
+    if (access.isOwner) return null;
+    if (!access.participant) return 'Join the contest first';
+    if (access.participant.status === 'REMOVED') return 'You have been removed from this contest';
+    if (access.phase === 'DRAFT' || access.phase === 'SCHEDULED') return 'The contest has not started yet';
+    return null;
+}
+
 export function assertCanSeeProblems(access: ContestAccess) {
-    if (access.isOwner) return;
-    if (!access.participant) throw new HttpError(403, 'Join the contest first');
-    if (access.participant.status === 'REMOVED') throw new HttpError(403, 'You have been removed from this contest');
-    if (access.phase === 'DRAFT' || access.phase === 'SCHEDULED') throw new HttpError(403, 'The contest has not started yet');
+    const denial = problemsDenial(access);
+    if (denial) throw new HttpError(403, denial);
 }
 
 // Workspace holding a user's code for a contest

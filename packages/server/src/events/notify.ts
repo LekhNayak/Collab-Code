@@ -55,7 +55,8 @@ export function examChanged(examId: string) {
 // ── One person ──────────────────────────────────────────────────────────────
 
 export type UserEvent =
-    | { type: 'submission'; contestId: string; id: string; status: string }
+    // `submission` comes with the final status, so the page needn't ask for it
+    | { type: 'submission'; contestId: string; id: string; status: string; submission?: object }
     | { type: 'contest-status'; contestId: string; status: string }
     | { type: 'exam-status'; examId: string; blocked: boolean; removed: boolean; reason?: string | null };
 

@@ -11,6 +11,7 @@ import collabRoutes from './routes/collab';
 import { requestLogger } from './middleware/requestLogger';
 import { globalApiLimiter } from './middleware/rateLimiter';
 import { attachUser, requireAuth } from './middleware/auth';
+import { plainRequests } from './middleware/plainRequests';
 import { metricsSnapshot } from './metrics';
 import { runnerHub } from './services/execution/runnerHub';
 
@@ -31,7 +32,8 @@ if (process.env.FRONTEND_URL) {
 app.use(cors({
     origin: allowedOrigins,
     credentials: true,
-    allowedHeaders: ['Content-Type', 'Authorization']
+    allowedHeaders: ['Content-Type', 'Authorization'],
+    maxAge: 86400, // browsers remember the permission (Chrome for 2 hours) instead of asking again after 5 seconds
 }));
 
 // Health check for the platform and for keep-warm pings. Registered before everything else so probes
@@ -49,6 +51,11 @@ app.get('/internal/metrics', (req, res) => {
     if (token ? given !== token : process.env.NODE_ENV === 'production') return res.status(404).end();
     res.json({ ...metricsSnapshot(), runners: runnerHub.status() });
 });
+
+// The web client's calls arrive as plain text to avoid CORS preflights: make them ordinary requests first. Only where a
+// signed-in user is needed anyway: without that, any website could sign people up or guess passwords from its visitors'
+// browsers, which the preflight prevents.
+app.use(['/git', '/execute', '/sessions', '/exam', '/contests', '/collab', '/auth/github-credentials'], plainRequests);
 
 // Verify the token once, then rate-limit by user (falls back to IP), then log
 app.use(attachUser);

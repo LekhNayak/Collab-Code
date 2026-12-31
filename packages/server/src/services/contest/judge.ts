@@ -221,15 +221,22 @@ let safetyTimer: NodeJS.Timeout | null = null;
 // Submissions this process is judging: claim token, and a signal that stops the work when the claim is lost
 const inFlight = new Map<string, { claimedAt: Date; lost: AbortController }>();
 
+export interface Claim {
+    id: string;
+    contestId: string;
+    problemId: string;
+    claimedAt: Date;
+}
+
 // Takes the oldest queued submission in one statement. Timestamps are written as UTC wall time, the way
 // Prisma stores DateTime in `timestamp(3)` columns, so the token compares equal in later Prisma queries
 // whatever the session's time zone.
 // Skips contests judged on a backend that is offline now (no runner connected); SQL problems run here and
 // never wait.
-export async function claimNextSubmission(available: Backend[] = availableBackends()): Promise<{ id: string; claimedAt: Date } | null> {
+export async function claimNextSubmission(available: Backend[] = availableBackends()): Promise<Claim | null> {
     const claimedAt = new Date();
     const at = claimedAt.toISOString();
-    const rows = await prisma.$queryRaw<{ id: string }[]>`
+    const rows = await prisma.$queryRaw<Omit<Claim, 'claimedAt'>[]>`
         UPDATE "Submission"
         SET "status" = 'RUNNING',
             "startedAt" = (${at}::timestamptz AT TIME ZONE 'UTC'),
@@ -245,8 +252,8 @@ export async function claimNextSubmission(available: Backend[] = availableBacken
             LIMIT 1
             FOR UPDATE OF s SKIP LOCKED
         )
-        RETURNING "id"`;
-    return rows.length ? { id: rows[0].id, claimedAt } : null;
+        RETURNING "id", "contestId", "problemId"`;
+    return rows.length ? { ...rows[0], claimedAt } : null;
 }
 
 function armSafetyPump() {
@@ -276,7 +283,7 @@ export function pumpJudge() {
                     const claim = await claimNextSubmission();
                     if (!claim) break;
                     judging++;
-                    judgeSubmission(claim.id, claim.claimedAt)
+                    judgeSubmission(claim)
                         .catch(err => console.error(`[Judge] Submission ${claim.id} failed:`, err))
                         .finally(() => {
                             judging--;
@@ -300,7 +307,8 @@ export function pumpJudge() {
     })();
 }
 
-async function judgeSubmission(id: string, claimedAt: Date) {
+async function judgeSubmission(claim: Claim) {
+    const { id, claimedAt } = claim;
     const lost = new AbortController();
     inFlight.set(id, { claimedAt, lost });
     const heartbeat = setInterval(() => {
@@ -313,7 +321,7 @@ async function judgeSubmission(id: string, claimedAt: Date) {
     }, HEARTBEAT_MS);
     heartbeat.unref();
     try {
-        await judgeClaimed(id, claimedAt, lost.signal);
+        await judgeClaimed(claim, lost.signal);
     } finally {
         clearInterval(heartbeat);
         inFlight.delete(id);
@@ -328,29 +336,48 @@ export async function contestJudgeBackend(contestId: string): Promise<Backend> {
     return isBackend(contest?.judgeBackend) ? contest.judgeBackend : preferred;
 }
 
-async function judgeClaimed(id: string, claimedAt: Date, signal: AbortSignal) {
-    const submission = await prisma.submission.findUnique({
-        where: { id },
-        include: { problem: { include: { tests: { orderBy: { order: 'asc' } } } } },
-    });
-    if (!submission) return;
-    const { problem } = submission;
-    const tests = problem.tests;
-    const backend: Backend = problem.kind === 'CODE' ? await contestJudgeBackend(submission.contestId) : judgeBackend;
+async function judgeClaimed({ id, contestId, problemId, claimedAt }: Claim, signal: AbortSignal) {
+    // The claim gave every key, so all of it is read in one round trip
+    const [submission, problem, tests, contest, user] = await Promise.all([
+        prisma.submission.findUnique({ where: { id } }),
+        prisma.problem.findUnique({ where: { id: problemId } }),
+        prisma.testCase.findMany({ where: { problemId }, orderBy: { order: 'asc' } }),
+        prisma.contest.findUnique({ where: { id: contestId }, select: { judgeBackend: true } }),
+        prisma.user.findFirst({ where: { submissions: { some: { id } } }, select: { username: true } }),
+    ]);
+    if (!submission || !problem || !user) return;
+    const backend: Backend = problem.kind !== 'CODE' ? judgeBackend
+        : isBackend(contest?.judgeBackend) ? contest.judgeBackend
+        : await contestJudgeBackend(contestId);
 
-    // The submitter's page and the organizer's monitor reload the submission when it moves
-    const announce = (status: string) => {
-        notifyUser(submission.userId, { type: 'submission', contestId: submission.contestId, id, status });
+    // The submitter's page and the organizer's monitor follow the submission as it moves
+    const announce = (status: string, finished?: object) => {
+        notifyUser(submission.userId, { type: 'submission', contestId: submission.contestId, id, status, submission: finished });
         contestAdminChanged(submission.contestId, 'submissions');
     };
     announce('RUNNING');
 
     // Only write while we still own the claim (a rejudge or stale recovery may have taken it back)
-    const save = async (data: Prisma.SubmissionUpdateManyMutationInput) => {
+    const save = async (data: Prisma.SubmissionUpdateInput) => {
         if (signal.aborted) return false;
-        const result = await prisma.submission.updateMany({ where: { id, status: 'RUNNING', startedAt: claimedAt }, data });
-        if (result.count === 1) announce(typeof data.status === 'string' ? data.status : 'RUNNING');
-        return result.count === 1;
+        // (update, not updateMany: that one is three trips to the database, BEGIN and COMMIT included)
+        const saved = await prisma.submission.update({ where: { id, status: 'RUNNING', startedAt: claimedAt }, data, select: { id: true } })
+            .catch(err => {
+                if (err?.code === 'P2025') return null; // no such row any more: the claim is gone
+                throw err;
+            });
+        if (saved) {
+            const status = typeof data.status === 'string' ? data.status : 'RUNNING';
+            // A final save carries what GET /contests/:id/submissions/:sid would answer
+            announce(status, status === 'DONE' || status === 'ERROR' ? {
+                ...submission,
+                ...data,
+                user,
+                problem: { index: problem.index, title: problem.title },
+                queuePosition: null,
+            } : undefined);
+        }
+        return saved !== null;
     };
     // Back in the queue, keeping its place: its backend is offline, and claims skip it until it's back
     const requeue = () => save({ status: 'QUEUED', startedAt: null, results: [], passed: 0 });
@@ -409,6 +436,7 @@ async function judgeClaimed(id: string, claimedAt: Date, signal: AbortSignal) {
     }
 
     const failed = backendFailure !== null;
+    const now = new Date();
     const finished = await save({
         status: failed ? 'ERROR' : 'DONE',
         verdict: failed ? 'IE' : overallVerdict(results.map(r => r.verdict)),
@@ -418,7 +446,8 @@ async function judgeClaimed(id: string, claimedAt: Date, signal: AbortSignal) {
         results: results as unknown as Prisma.InputJsonValue,
         compileOutput: compileOutput ?? (failed ? backendFailure : null),
         backend: problem.kind === 'CODE' ? backend : null,
-        finishedAt: new Date(),
+        finishedAt: now,
+        updatedAt: now, // set here so the event shows what the row holds
     });
     if (finished) invalidateLeaderboard(submission.contestId);
 }

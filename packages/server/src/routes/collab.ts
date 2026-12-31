@@ -2,10 +2,13 @@ import { Router, Request, Response } from 'express';
 import type { CollabRole } from '@prisma/client';
 import { isValidWorkspaceId } from '../services/WorkspaceStore';
 import * as rooms from '../collab/rooms';
+import { cleanSessionName, enterWorkspace } from '../services/enterWorkspace';
+import { SessionService } from '../services/sessionService';
 
 // Room access: creating a room, asking to join, admitting / removing / re-roling people, and the comment thread.
 // Who may do what is decided in collab/rooms.ts; this file only reads the request and reports the outcome.
 const router = Router();
+const sessions = new SessionService();
 
 const ROLES: CollabRole[] = ['OWNER', 'CO_OWNER', 'WRITE', 'COMMENT', 'READ'];
 const asRole = (value: unknown): CollabRole | undefined => (ROLES.includes(value as CollabRole) ? (value as CollabRole) : undefined);
@@ -37,16 +40,31 @@ router.post('/rooms', async (req: Request, res: Response) => {
     const defaultRole = asRole(req.body?.defaultRole);
     if (!defaultRole) return res.status(400).json({ error: 'Choose the role people get when they join' });
     try {
-        res.status(201).json(await rooms.createRoom(roomId, { id: userOf(req).id, name: nameOf(req) }, defaultRole));
+        const name = nameOf(req);
+        const state = await rooms.createRoom(roomId, { id: userOf(req).id, name }, defaultRole);
+        const sessionName = cleanSessionName(req.body?.sessionName);
+        // The room exists either way; without a session here, entering it makes one
+        const session = sessionName
+            ? await sessions.createSession(sessionName, roomId, roomId, name).catch(err => void console.error('[Collab]', err))
+            : undefined;
+        res.status(201).json({ ...state, session });
     } catch (err) {
         fail(res, err);
     }
 });
 
-// Enter a room (or ask to). Answers with this person's standing: pending, active or removed.
+// Enter a room (or ask to). Answers with this person's standing: pending, active or removed. Someone who is in
+// also gets the workspace, saving the page a second trip.
 router.post('/rooms/:roomId/join', async (req: Request, res: Response) => {
     try {
-        res.json(await rooms.joinRoom(req.params.roomId, { id: userOf(req).id, name: nameOf(req) }));
+        const { roomId } = req.params;
+        const name = nameOf(req);
+        const state = await rooms.joinRoom(roomId, { id: userOf(req).id, name });
+        if (state.me.status !== 'ACTIVE') return res.json(state);
+        const workspace = await enterWorkspace(roomId, { name, canWrite: state.me.canWrite, sessionName: req.body?.sessionName })
+            // The page then asks /git/enter and shows that error
+            .catch(err => void console.error('[Collab]', err));
+        res.json({ ...state, workspace });
     } catch (err) {
         fail(res, err);
     }

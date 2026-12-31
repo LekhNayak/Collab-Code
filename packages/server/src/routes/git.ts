@@ -5,6 +5,7 @@ import { inDbOrder, withLock } from '../collab/lock';
 import { SearchError, searchWorkspace } from '../services/search';
 import { inWorkspace, persist, canAccessWorkspace } from '../collab/workspace';
 import { filesAccessError } from '../collab/rooms';
+import { enterWorkspace, seedWorkspace } from '../services/enterWorkspace';
 import { openFile, flushWorkspace, liveContent, detachPaths, writeDetached, reloadFromDisk, announceTreeChange } from '../collab/persistence';
 import { cloneLimiter } from '../middleware/rateLimiter';
 import prisma from '../db';
@@ -35,9 +36,10 @@ function workspaceAccessError(req: Request, id: unknown): string | null {
     return null;
 }
 
-// Collab rooms have roles: reading needs a seat in the room, changing anything needs write access. Opening a file
-// into the live doc and flushing it are POSTs but only read the room's files, so they count as reading.
-const readsOnly = (req: Request) => req.method === 'GET' || req.method === 'HEAD' || /^\/(open|flush)\//.test(req.path);
+// Collab rooms have roles: reading needs a seat in the room, changing anything needs write access. Entering the
+// workspace, opening a file into the live doc and flushing it are POSTs but only read the room's files, so they count
+// as reading.
+const readsOnly = (req: Request) => req.method === 'GET' || req.method === 'HEAD' || /^\/(open|flush|enter)\//.test(req.path);
 
 // Routes that can add, remove or move files and folders
 const TREE_CHANGING = /^\/(file|upload|pull|checkout)\//;
@@ -105,16 +107,24 @@ router.post('/init', async (req: Request, res: Response) => {
         return res.status(accessError.startsWith('Invalid') ? 400 : 403).json({ error: accessError });
     }
     try {
-        await inWorkspace(workspaceId, async () => {
-            const seeded = gitService.initWorkspace(workspaceId);
-            if (seeded) {
-                const buf = fs.readFileSync(gitService.resolveFilePath(workspaceId, seeded));
-                await persist(workspaceId, () => store.upsertFile(workspaceId, seeded, buf));
-            }
-        });
+        await inWorkspace(workspaceId, () => seedWorkspace(workspaceId));
         res.status(200).json({ message: 'Workspace initialized' });
     } catch (error: any) {
         res.status(500).json({ error: error.message || 'Failed to init workspace' });
+    }
+});
+
+// Open a workspace in one go: its file tree and saved session. A brand-new one gets its first file, if the
+// caller may write.
+router.post('/enter/:workspaceId', async (req: Request, res: Response) => {
+    const { workspaceId } = req.params;
+    const user = (req as any).user;
+    try {
+        const canWrite = !(await filesAccessError(workspaceId, user?.id, true));
+        const name = typeof req.body?.name === 'string' && req.body.name.trim() ? req.body.name.trim() : user?.username;
+        res.status(200).json(await enterWorkspace(workspaceId, { name, canWrite, sessionName: req.body?.sessionName }));
+    } catch (error: any) {
+        res.status(500).json({ error: error.message || 'Failed to open the workspace' });
     }
 });
 
@@ -221,18 +231,22 @@ router.put('/file/:workspaceId/*', async (req: Request, res: Response) => {
 router.post('/file/:workspaceId/*', async (req: Request, res: Response) => {
     const { workspaceId } = req.params;
     const filePath = (req.params as any)[0];
-    const { isDirectory, content } = req.body;
+    const { isDirectory, content, open } = req.body;
     if (!filePath) {
         return res.status(400).json({ error: 'File path is required' });
     }
     try {
-        await inWorkspace(workspaceId, async () => {
+        const tree = await inWorkspace(workspaceId, async () => {
             gitService.createFile(workspaceId, filePath, !!isDirectory, content);
             if (!isDirectory) {
+                // Into the live document first, so the editor isn't waiting for the database. If nobody is
+                // connected there is nothing to open it in.
+                if (open === true) openFile(workspaceId, filePath);
                 await persist(workspaceId, () => store.upsertFile(workspaceId, filePath, Buffer.from(content || '', 'utf-8')));
             }
+            return gitService.getFileTree(workspaceId);
         });
-        res.status(201).json({ message: 'Created', path: filePath });
+        res.status(201).json({ message: 'Created', path: filePath, tree });
     } catch (error: any) {
         const status = error.message.includes('Already exists') ? 409 : 500;
         res.status(status).json({ error: error.message });
@@ -247,12 +261,13 @@ router.delete('/file/:workspaceId/*', async (req: Request, res: Response) => {
         return res.status(400).json({ error: 'File path is required' });
     }
     try {
-        await inWorkspace(workspaceId, async () => {
+        const tree = await inWorkspace(workspaceId, async () => {
             gitService.deleteFile(workspaceId, filePath);
             detachPaths(workspaceId, filePath);
             await persist(workspaceId, () => store.deletePrefix(workspaceId, filePath));
+            return gitService.getFileTree(workspaceId);
         });
-        res.status(200).json({ message: 'Deleted', path: filePath });
+        res.status(200).json({ message: 'Deleted', path: filePath, tree });
     } catch (error: any) {
         res.status(errorStatus(error)).json({ error: error.message });
     }
@@ -266,7 +281,7 @@ router.patch('/file/:workspaceId', async (req: Request, res: Response) => {
         return res.status(400).json({ error: 'oldPath and newPath are required' });
     }
     try {
-        await inWorkspace(workspaceId, async () => {
+        const tree = await inWorkspace(workspaceId, async () => {
             // Take the files out of the live doc first, keeping edits that weren't saved yet
             const unsaved = detachPaths(workspaceId, oldPath);
             try {
@@ -282,8 +297,9 @@ router.patch('/file/:workspaceId', async (req: Request, res: Response) => {
                     await store.upsertFile(workspaceId, p, fs.readFileSync(gitService.resolveFilePath(workspaceId, p)));
                 }
             });
+            return gitService.getFileTree(workspaceId);
         });
-        res.status(200).json({ message: 'Renamed', oldPath, newPath });
+        res.status(200).json({ message: 'Renamed', oldPath, newPath, tree });
     } catch (error: any) {
         res.status(500).json({ error: error.message });
     }
@@ -570,7 +586,7 @@ router.post('/upload/:workspaceId', upload.any(), async (req: Request, res: Resp
                 });
             }
 
-            const uploaded = await inWorkspace(workspaceId, async () => {
+            const { uploaded, tree } = await inWorkspace(workspaceId, async () => {
                 await flushWorkspace(workspaceId);
                 let count = 0;
                 let written = 0;
@@ -606,11 +622,11 @@ router.post('/upload/:workspaceId', upload.any(), async (req: Request, res: Resp
                 }
 
                 reloadFromDisk(workspaceId);
-                return count;
+                return { uploaded: count, tree: await gitService.getFileTree(workspaceId) };
             });
 
             persistInBackground(workspaceId);
-            res.json({ uploaded, message: `Extracted ${uploaded} files from zip` });
+            res.json({ uploaded, message: `Extracted ${uploaded} files from zip`, tree });
 
         } else if (mode === 'folder') {
             let folderFiles = files?.filter(f => f.fieldname === 'files') || [];
@@ -635,7 +651,7 @@ router.post('/upload/:workspaceId', upload.any(), async (req: Request, res: Resp
                 return res.status(400).json({ error: 'No files uploaded' });
             }
 
-            const uploaded = await inWorkspace(workspaceId, async () => {
+            const { uploaded, tree } = await inWorkspace(workspaceId, async () => {
                 await flushWorkspace(workspaceId);
                 let count = 0;
 
@@ -662,7 +678,7 @@ router.post('/upload/:workspaceId', upload.any(), async (req: Request, res: Resp
                 }
 
                 reloadFromDisk(workspaceId);
-                return count;
+                return { uploaded: count, tree: await gitService.getFileTree(workspaceId) };
             });
 
             console.log('[UPLOAD][folder] Completed upload', {
@@ -671,7 +687,7 @@ router.post('/upload/:workspaceId', upload.any(), async (req: Request, res: Resp
             });
 
             persistInBackground(workspaceId);
-            res.json({ uploaded, message: `Uploaded ${uploaded} files` });
+            res.json({ uploaded, message: `Uploaded ${uploaded} files`, tree });
 
         } else {
             res.status(400).json({ error: 'Invalid mode. Use "zip" or "folder"' });

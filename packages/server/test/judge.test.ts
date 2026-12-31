@@ -23,12 +23,14 @@ vi.mock('../src/services/executionService', async importOriginal => {
     };
 });
 
+import request from 'supertest';
+import { app } from '../src/app';
 import prisma from '../src/db';
 import { metricsSnapshot } from '../src/metrics';
 import {
     claimNextSubmission, judgeActivity, pumpJudge, recoverStaleSubmissions, startJudge, stopJudge,
 } from '../src/services/contest/judge';
-import { createLiveContest, createSubmission, createUser, sleep, waitFor } from './helpers';
+import { auth, createLiveContest, createSubmission, createUser, sleep, waitFor } from './helpers';
 import { subscribe as hubSubscribe, unsubscribe as hubUnsubscribe } from '../src/events/hub';
 
 const ok = (stdout: string) => ({ kind: 'ok', stdout, stderr: '', timeMs: 5, timeExact: true });
@@ -135,6 +137,27 @@ describe('judging', () => {
         hubUnsubscribe(`user:${userId}`, listener);
         // after finishing, the judge goes quiet again
         await waitFor(() => judgeActivity().judging === 0 && !judgeActivity().pumping);
+    });
+
+    it('sends the finished submission to its submitter, as the submission route would answer it', async () => {
+        const submitter = await createUser();
+        const { contest, problem } = await createLiveContest(ownerId, {
+            tests: [{ input: '1\n', expectedOutput: '1\n', isSample: true }, { input: '2\n', expectedOutput: '2\n' }],
+        });
+        fakeRun.impl = async req => ok(req.stdin);
+        const heard: any[] = [];
+        const listener = { deliver: (_topic: string, data: any) => heard.push(data) };
+        hubSubscribe(`user:${submitter.user.id}`, listener, 'user');
+        const sub = await createSubmission(contest.id, problem.id, submitter.user.id);
+        pumpJudge();
+        await waitFor(() => heard.some(m => m.status === 'DONE'));
+        hubUnsubscribe(`user:${submitter.user.id}`, listener);
+
+        const res = await request(app).get(`/contests/${contest.id}/submissions/${sub.id}`).set(auth(submitter.token)).expect(200);
+        const { serverNow: _serverNow, ...expected } = res.body;
+        const withSubmission = heard.filter(m => m.submission);
+        expect(withSubmission).toHaveLength(1);
+        expect(JSON.parse(JSON.stringify(withSubmission[0].submission))).toEqual(expected);
     });
 
     it('judges tests in batches, samples apart from hidden tests, and runs unreported tests on their own', async () => {
