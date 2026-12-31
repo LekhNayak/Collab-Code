@@ -40,7 +40,7 @@ PUT <jwt>
 | Endpoint | Description |
 |---|---|
 | `POST /git/init` | Prepares a workspace, and adds a starter file to a brand-new one. |
-| `POST /git/enter/:workspaceId` | Opens a workspace in one call: its file tree and saved session (created if there is none). A brand-new one gets `main.py`, if the caller may write. Read-only members may call it. |
+| `POST /git/enter/:workspaceId` | Opens a workspace in one call: its file `tree`, its saved `session` (created if there is none), and `preview`, the `path` and beginning (100 lines, 20,000 characters at most) of the active tab, unsaved typing included. `preview` is missing if no text file is open. A brand-new workspace gets `main.py`, if the caller may write. Read-only members may call it. |
 | `GET /git/tree/:workspaceId` | File tree. |
 | `POST /git/open/:workspaceId/*` | Loads a file into the live document. The content arrives over the WebSocket. |
 | `POST /git/flush/:workspaceId` | Saves pending editor changes now (Ctrl+S). |
@@ -63,7 +63,7 @@ PUT <jwt>
 | Endpoint | Description |
 |---|---|
 | `POST /collab/rooms` | Creates a room with the role newcomers get. With `sessionName`, also creates an IDE session and returns it. |
-| `POST /collab/rooms/:roomId/join` | Enters a room, or asks to. Those who are in also get `workspace` (the file tree and session), so the page needn't call `/git/enter`. |
+| `POST /collab/rooms/:roomId/join` | Enters a room, or asks to. Those who are in also get `workspace` (what `/git/enter` answers), so the page needn't call it. |
 | `GET /collab/rooms/:roomId` | Your standing in the room, and its members. |
 | `PATCH /collab/rooms/:roomId` | Sets the newcomers' role (owner). |
 | `POST /collab/rooms/:roomId/members/:userId/role` | Changes a member's role. |

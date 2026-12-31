@@ -43,7 +43,7 @@ To judge contests on your own machines and make the terminal interactive, set `R
 
 Every call pays the distance between the browser and the API once, and the distance between the API and the database once for each query that has to wait for the one before it.
 
-Measured from India in December 2026: browser to API about 260 ms, and API to database about 50 to 70 ms per query. `render.yaml` sets no region, so the API is probably in Render's default, Oregon, and the database is in another region: within one region that trip takes 1 to 3 ms. Check both in the Render and Neon dashboards. Then put the database in the same region as the API, and both near the users.
+Measured from India in December 2026: browser to API about 260 ms, opening a WebSocket about 1 s (it needs about four trips instead of one), and API to database about 50 to 70 ms per query. `render.yaml` sets no region, so the API is probably in Render's default, Oregon, and the database is in another region: within one region that trip takes 1 to 3 ms. Check both in the Render and Neon dashboards. Then put the database in the same region as the API, and both near the users.
 
 | Setup | Browser to API | API to database, per query |
 |---|---|---|
@@ -57,18 +57,22 @@ A region can only be chosen when a Render service is created, so moving means cr
 3. Create a new Render web service from the same repository in that region, with the same environment variables and the new `DATABASE_URL`. Keep the same `JWT_SECRET`, or everyone is signed out.
 4. Update the GitHub secrets `DATABASE_URL` and `RENDER_DEPLOY_HOOK_URL`.
 5. Set `VITE_API_URL` in Vercel to the new address, and redeploy.
-6. Check that everything works, then delete the old Render service (two free services awake all month exceed the 750 free hours), and later the old Neon project.
+6. Check that everything works, then delete the old Render service (both would use up the same 750 free hours a month), and later the old Neon project.
 
 If only one thing can be moved, move the database next to the API. That needs steps 1 and 2 and the two `DATABASE_URL`s only.
 
-### Keeping the server awake
+### When the server sleeps
 
-The free plan puts the server to sleep after 15 minutes without outside traffic, and waking it takes 10 to 60 seconds. `render.yaml` sets `KEEP_WARM=1`, which makes the server request its own `/healthz` every 10 minutes, so it stays awake without any setup. If the service isn't managed by the Blueprint, add `KEEP_WARM=1` yourself under **Environment**. An outside uptime monitor (for example [UptimeRobot](https://uptimerobot.com) or [cron-job.org](https://cron-job.org)) requesting `https://<your-api>/healthz` every 10 minutes works too. Use one if you set `KEEP_WARM` to `0`.
+Render's free plan puts the server to sleep after 15 minutes without outside traffic. The next visitor waits while it wakes: 10 to 60 seconds.
 
-- `/healthz` doesn't touch the database, and an idle server makes no database queries, so Neon still suspends between users and its monthly compute is only spent while people use the app.
-- One service awake all month uses about 744 of the workspace's 750 free instance hours, which leaves none for another free service in the same Render workspace. Set `KEEP_WARM` to `0` if another free service shares the workspace.
+We accept that, and don't work around it: no keep-alive requests, neither from the server itself nor from a monitoring service. Sleeping is part of the free plan. What the app does instead:
 
-> Only keep the server awake once this version is deployed. Older versions queried the database every 10 seconds; kept awake all month, they would use more compute than Neon's free plan allows.
+- A visitor's page asks `/healthz` as soon as it opens, so the server is already waking while they look at the first page. If it takes longer than 2.5 seconds, a notice says so.
+- `/healthz` doesn't touch the database, and an idle server makes no database queries, so Neon can sleep too and its monthly compute is only spent while people use the app.
+
+If the first visit has to be fast, use a paid plan: those don't sleep.
+
+> A service that was deployed on 31 December 2026 may still have a `KEEP_WARM` variable under **Environment**. Nothing reads it any more; you can delete it.
 
 ### Measuring
 

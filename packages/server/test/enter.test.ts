@@ -101,6 +101,55 @@ describe('entering a room', () => {
     });
 });
 
+describe('the file a workspace opens with', () => {
+    const roomWith = async (files: Record<string, string | Buffer>, session: object) => {
+        const owner = await createUser();
+        const room = wsId();
+        await join(owner, room);
+        for (const [name, content] of Object.entries(files)) gitService.writeFileRaw(room, name, Buffer.from(content as string));
+        await request(app).put(`/sessions/${room}`).set(auth(owner.token)).send(session).expect(200);
+        return { owner, room, preview: async () => (await join(owner, room)).body.workspace.preview };
+    };
+
+    it('is the active tab, or else the first one, and comes with the answer', async () => {
+        const files = { 'a.py': 'text of a\n', 'b.py': 'text of b\n' };
+        const active = await roomWith(files, { openTabs: ['/a.py', '/b.py'], activeTab: '/b.py' });
+        expect(await active.preview()).toEqual({ path: '/b.py', text: 'text of b\n' });
+        const entered = await post(active.owner, `/git/enter/${active.room}`).expect(200);
+        expect(entered.body.preview).toEqual({ path: '/b.py', text: 'text of b\n' });
+
+        const closed = await roomWith(files, { openTabs: ['/a.py', '/b.py'], activeTab: '/closed.py' });
+        expect((await closed.preview()).path).toBe('/a.py');
+    });
+
+    it('has what someone is typing in it, saved or not', async () => {
+        const { owner, room, preview } = await roomWith({ 'a.py': 'saved\n' }, { openTabs: ['/a.py'], activeTab: '/a.py' });
+        const doc = new Y.Doc();
+        const provider = new WebsocketProvider(base, room, doc, { WebSocketPolyfill: WebSocket as any, params: { token: owner.token, open: '1' }, disableBc: true });
+        const text = await waitFor(() => doc.getMap<Y.Text>('files').get('/a.py'));
+        text.insert(0, 'just typed\n');
+        await waitFor(async () => (await preview()).text === 'just typed\nsaved\n', 900); // autosave waits a second
+        provider.destroy();
+    });
+
+    it('is only its beginning', async () => {
+        const lines = await roomWith({ 'a.py': 'x\n'.repeat(5000) }, { openTabs: ['/a.py'], activeTab: '/a.py' });
+        expect((await lines.preview()).text.split('\n')).toHaveLength(100);
+        const wide = await roomWith({ 'a.py': 'x'.repeat(50_000) }, { openTabs: ['/a.py'], activeTab: '/a.py' });
+        expect((await wide.preview()).text).toHaveLength(20_000);
+    });
+
+    it('is left out when there is nothing to show, and the workspace opens all the same', async () => {
+        const files = { 'image.png': Buffer.from([1, 0, 2]) };
+        for (const session of [{}, { openTabs: [], activeTab: '/image.png' }, { openTabs: ['/image.png'] }, { openTabs: ['/gone.py'] }, { openTabs: ['../../../secret'] }, { openTabs: [7] }]) {
+            const { owner, room } = await roomWith(files, session);
+            const { workspace } = (await join(owner, room)).body;
+            expect(workspace.session.id).toBe(room);
+            expect(workspace).not.toHaveProperty('preview');
+        }
+    });
+});
+
 describe('file changes', () => {
     it('answer with the new tree, and can open a new file in the live document', async () => {
         const owner = await createUser();

@@ -32,12 +32,12 @@ What it covers:
 | `ws.test.ts` | Who may open which WebSocket, blocks, removals and the end of a contest reaching editors that are already open, and monitors not being able to load files the person hasn't opened |
 | `collab.test.ts` | The document server and autosave: edits not echoed to their author, read-only edits dropped, saving to disk and Postgres, the disk winning over stale content, a slow database not blocking the workspace or reverting newer edits, deletes not undone by a save in flight, and the last edits saved on shutdown; files and open tabs sent with the connection, old copies and offline typing returning after that, and the roles of a room set up while someone is connected |
 | `events.test.ts` | Who may subscribe to which events topic, and real actions (a block, a contest ending, an exam join) reaching the right subscribers |
-| `rooms.test.ts` | The room access cache: repeated checks answered from memory, and every role change seen immediately |
+| `rooms.test.ts` | Creating a room, also when two people take the same id at once, and the room access cache: repeated checks answered from memory, and every role change seen immediately |
 | `runners.test.ts` | Runner agents (a fake one in the test): token checks, runs going to the least busy runner, languages no runner has, contests pinned to a runner, submissions waiting while it's offline and going back to the queue when it drops, a Wandbox contest staying on Wandbox, and the terminal's run socket (streamed output, typing, stopping) |
 | `sql.test.ts` | SQL problems' time limits: a query timed by its CPU use, runaway queries stopped (two at once) and the pool working again afterwards |
 | `workspace.test.ts` | Restoring a wiped workspace in size-limited batches, search (case, regular expressions, skipped folders and binary files), which files a multi-file run includes and who gets them, streamed downloads, refusing zip bombs |
 | `plain.test.ts` | Calls sent as plain text: they become the calls they stand for, malformed or oversized ones are refused, they can't be used to sign in or register, and they need no permission from the browser |
-| `enter.test.ts` | Joining a room answers with the workspace and session (and nothing for people who aren't in), file changes answer with the new tree and can open the file, and comments reach the control socket once a person is in |
+| `enter.test.ts` | Joining a room answers with the workspace, the session and the beginning of the open file as it is at that moment (and nothing for people who aren't in), file changes answer with the new tree and can open the file, and comments reach the control socket once a person is in |
 | `contest-enter.test.ts` | `POST /contests/enter`: participants get the problems with samples only, problems and submissions are held back from whoever may not see them, and submitting answers with the summary and allows one submission in flight |
 
 ## Checking the UI by hand

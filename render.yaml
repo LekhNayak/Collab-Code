@@ -47,10 +47,6 @@ services:
         value: production
       - key: DATA_DIR
         value: /data
-      # Keeps the service awake (the server pings its own /healthz). Uses about 744 of the workspace's 750 free hours
-      # a month, so set it to "0" if another free service shares this Render workspace.
-      - key: KEEP_WARM
-        value: "1"
       # Optional: point at a self-hosted Piston (e.g. https://piston.example.com/api/v2).
       # When unset, code runs on the free Wandbox API, which accepts only ~10 runs per minute per IP:
       # enough to try contests, not for a real one. With Piston, raise PISTON_OUTPUT_MAX_SIZE and set

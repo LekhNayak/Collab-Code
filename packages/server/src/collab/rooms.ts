@@ -313,19 +313,30 @@ function dropConnections(roomId: string, userId: string, message: unknown) {
 
 // ── Joining ─────────────────────────────────────────────────────────────────
 
+// Stores a room together with its owner, or returns null if the id is taken. One statement, so one trip to the database:
+// Prisma's nested create is a transaction of seven. (Times are UTC wall time, the way Prisma stores them.)
+async function insertRoom(roomId: string, user: { id: string; name: string }, defaultRole: CollabRole): Promise<RoomWithMembers | null> {
+    const now = new Date();
+    const at = now.toISOString();
+    const inserted = await prisma.$executeRaw`
+        WITH room AS (
+            INSERT INTO "CollabRoom" ("id", "ownerId", "defaultRole", "createdAt")
+            VALUES (${roomId}, ${user.id}, ${defaultRole}::"CollabRole", ${at}::timestamptz AT TIME ZONE 'UTC')
+            ON CONFLICT DO NOTHING
+            RETURNING "id", "createdAt"
+        )
+        INSERT INTO "CollabMember" ("roomId", "userId", "username", "role", "status", "joinedAt", "updatedAt")
+        SELECT "id", ${user.id}, ${user.name}, 'OWNER', 'ACTIVE', "createdAt", "createdAt" FROM room`;
+    invalidateRoom(roomId); // "no such room" may be remembered
+    if (inserted === 0) return null;
+    const owner: CollabMember = { roomId, userId: user.id, username: user.name, role: 'OWNER', status: 'ACTIVE', coOwnerSince: null, joinedAt: now, updatedAt: now };
+    return { id: roomId, ownerId: user.id, defaultRole, createdAt: now, members: [owner] };
+}
+
 export async function createRoom(roomId: string, user: { id: string; name: string }, defaultRole: CollabRole): Promise<RoomState> {
     if (!MEMBER_ROLES.includes(defaultRole)) throw new AccessError(400, 'Choose read, comment or write as the role newcomers get');
-    if (await loadRoom(roomId)) throw new AccessError(409, 'A room with this id already exists');
-    const room = await prisma.collabRoom.create({
-        data: {
-            id: roomId,
-            ownerId: user.id,
-            defaultRole,
-            members: { create: { userId: user.id, username: user.name, role: 'OWNER', status: 'ACTIVE' } },
-        },
-        include: { members: true },
-    });
-    invalidateRoom(roomId); // the check above cached "no such room"
+    const room = await insertRoom(roomId, user, defaultRole);
+    if (!room) throw new AccessError(409, 'A room with this id already exists');
     return buildState(room, user.id);
 }
 
@@ -335,19 +346,9 @@ export async function createRoom(roomId: string, user: { id: string; name: strin
  */
 export async function joinRoom(roomId: string, user: { id: string; name: string }): Promise<RoomState> {
     const name = cleanName(user.name, 'Anonymous');
-    let room = await loadRoom(roomId);
-    if (!room) {
-        try {
-            room = await prisma.collabRoom.create({
-                data: { id: roomId, ownerId: user.id, members: { create: { userId: user.id, username: name, role: 'OWNER', status: 'ACTIVE' } } },
-                include: { members: true },
-            });
-            invalidateRoom(roomId);
-        } catch {
-            invalidateRoom(roomId);
-            room = await mustLoad(roomId); // someone else claimed it a moment ago
-        }
-    }
+    const room = await loadRoom(roomId)
+        ?? await insertRoom(roomId, { id: user.id, name }, 'WRITE')
+        ?? await mustLoad(roomId); // someone else claimed it a moment ago
 
     const member = room.members.find(m => m.userId === user.id);
     if (!member) {

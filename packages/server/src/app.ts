@@ -36,9 +36,8 @@ app.use(cors({
     maxAge: 86400, // browsers remember the permission (Chrome for 2 hours) instead of asking again after 5 seconds
 }));
 
-// Health check for the platform and for keep-warm pings. Registered before everything else so probes
-// don't count against rate limits, and it never touches the database: a ping every few minutes keeps
-// the API awake without keeping Neon's compute awake.
+// Health check for the platform, and what the web client asks first while the free-plan server wakes up. Registered
+// before everything else so it doesn't count against rate limits. It never touches the database, so it can't wake Neon.
 app.get('/healthz', (req, res) => {
     res.json({ status: 'ok' });
 });

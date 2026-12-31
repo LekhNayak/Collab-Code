@@ -2,9 +2,7 @@ import crypto from 'crypto';
 import { afterAll, describe, expect, it } from 'vitest';
 import prisma from '../src/db';
 import { metricsSnapshot } from '../src/metrics';
-import {
-    approveRequest, createRoom, documentAccess, filesAccessError, joinRoom, kickMember, mayListen, setDefaultRole, setMemberRole,
-} from '../src/collab/rooms';
+import { approveRequest, createRoom, documentAccess, filesAccessError, joinRoom, kickMember, mayListen, setDefaultRole, setMemberRole, stateFor } from '../src/collab/rooms';
 
 afterAll(async () => {
     await prisma.$disconnect();
@@ -12,6 +10,29 @@ afterAll(async () => {
 
 const roomId = () => `CR-${crypto.randomBytes(4).toString('hex')}`;
 const queries = () => metricsSnapshot().db.queriesTotal;
+
+describe('creating a room', () => {
+    it('stores the owner and the role newcomers get, as the answer says', async () => {
+        const id = roomId();
+        const created = await createRoom(id, { id: 'maker-1', name: 'Maker' }, 'COMMENT');
+        expect(created).toMatchObject({ roomId: id, ownerId: 'maker-1', defaultRole: 'COMMENT', me: { role: 'OWNER', status: 'ACTIVE', canManage: true } });
+        const stored = await prisma.collabRoom.findUniqueOrThrow({ where: { id }, include: { members: true } });
+        expect(stored).toMatchObject({ ownerId: 'maker-1', defaultRole: 'COMMENT', members: [{ userId: 'maker-1', username: 'Maker', role: 'OWNER', status: 'ACTIVE' }] });
+        for (const at of [stored.createdAt, stored.members[0].joinedAt, stored.members[0].updatedAt]) expect(Math.abs(at.getTime() - Date.now())).toBeLessThan(60_000);
+        expect(await stateFor(id, 'maker-1')).toEqual(created);
+    });
+
+    it('refuses an id that is taken, also when two people take it at the same moment', async () => {
+        const id = roomId();
+        const tries = await Promise.allSettled(['first', 'second'].map(who => createRoom(id, { id: who, name: who }, 'READ')));
+        expect(tries.filter(t => t.status === 'fulfilled')).toHaveLength(1);
+        expect((tries.find(t => t.status === 'rejected') as PromiseRejectedResult).reason).toMatchObject({ status: 409 });
+        const before = await prisma.collabRoom.findUniqueOrThrow({ where: { id }, include: { members: true } });
+        await expect(createRoom(id, { id: 'late', name: 'Late' }, 'WRITE')).rejects.toMatchObject({ status: 409 });
+        expect(await prisma.collabRoom.findUniqueOrThrow({ where: { id }, include: { members: true } })).toEqual(before);
+        expect(before.members).toHaveLength(1);
+    });
+});
 
 describe('room access cache', () => {
     it('answers repeated access checks from memory, and concurrent ones with a single load', async () => {

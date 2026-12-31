@@ -25,17 +25,6 @@ importLegacySessions().catch(err => console.error('[Init] Failed to import legac
 loadCustomExtensions().catch(err => console.error('[Init] Failed to load custom extensions:', err));
 startJudge();
 
-// Render's free plan sleeps after 15 minutes without outside traffic, and waking takes 10 to 60 s. A request to our own
-// public address comes back in through Render, so it counts as traffic. /healthz never touches the database, so Neon still sleeps.
-if (process.env.KEEP_WARM === '1' && process.env.RENDER_EXTERNAL_URL) {
-    const keepWarm = setInterval(() => {
-        fetch(`${process.env.RENDER_EXTERNAL_URL}/healthz`)
-            .then(res => res.body?.cancel())
-            .catch(() => {});
-    }, 10 * 60 * 1000);
-    keepWarm.unref();
-}
-
 // Save open documents before exiting. In the container, tini (PID 1) passes the platform's SIGTERM on to
 // this process; without a handler Node would exit at once, mid-edit.
 const SHUTDOWN_TIMEOUT_MS = 20000;

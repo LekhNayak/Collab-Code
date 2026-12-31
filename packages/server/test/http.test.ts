@@ -10,7 +10,7 @@ afterAll(async () => {
 });
 
 describe('platform endpoints', () => {
-    it('answers /healthz without touching the database (keep-warm pings must not wake Neon)', async () => {
+    it('answers /healthz without touching the database (health checks must not wake Neon)', async () => {
         const before = metricsSnapshot().db.queriesTotal;
         for (let i = 0; i < 5; i++) await request(app).get('/healthz').expect(200, { status: 'ok' });
         expect(metricsSnapshot().db.queriesTotal).toBe(before);
