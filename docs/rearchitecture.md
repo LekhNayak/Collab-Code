@@ -26,7 +26,7 @@ Decisions that stay: no Oracle Cloud; Go only for the code runner (the API and r
 
 ### Phase 0: safety net
 
-- **Tests.** A vitest and supertest suite against a local Postgres. It now has 157 tests in 14 files, covering the risky parts: WebSocket access, saving, rooms, exams, contests, the judge, execution, files and Git. See [Testing](testing.md).
+- **Tests.** A vitest and supertest suite against a local Postgres. It now has 158 tests in 14 files, covering the risky parts: WebSocket access, saving, rooms, exams, contests, the judge, execution, files and Git. See [Testing](testing.md).
 - **Local Postgres** in `docker-compose.yml`, so local development no longer shares the production judge queue.
 - **`/internal/metrics`** (token-protected): event-loop lag, memory, sockets by kind, database queries per minute, runs by backend, save times, connected runners.
 - **Manual UI checklist** in [Testing](testing.md), extended in every phase.
@@ -170,11 +170,11 @@ What was in the way, besides the number of requests: Prisma's `updateMany` is th
 
 Two old bugs that could lose typing came up on the way and are fixed, each with tests that failed first: someone reconnecting with unsaved typing after a save they never heard about, when the file had been opened again meanwhile; and a deploy, where the new server trusted its older copy of a file over what the previous one was still saving.
 
-A third problem showed while measuring during a deploy: creating a file in the minute when two servers run ended in "Not connected to this workspace yet". The whole room now moves to the new server together ([System design, "One room, two servers"](system-design.md#711-one-room-two-servers)). The same section describes what is left of it: someone who reloads or reconnects in that minute can still lose typing.
+A third problem showed while measuring during a deploy: creating a file in the minute when two servers run ended in "Not connected to this workspace yet". The whole room now moves to the new server together ([System design, "One room, two servers"](system-design.md#711-one-room-two-servers)). The same section describes what is left of it: someone who reloads or reconnects just then can still lose typing, if the previous server lives longer than 20 seconds.
 
 ## How it was checked
 
-- **Server:** 157 automated tests against Postgres, run on every push (CI).
+- **Server:** 158 automated tests against Postgres, run on every push (CI).
 - **Runner:** Go tests on Linux as root, in CI and locally, with cgroups, without cgroups, and in plain mode. They cover limits, signals, isolation, streaming, typing and cancelling.
 - **End to end:** the real server and the real runner container, 29 checks:
   - all 9 languages

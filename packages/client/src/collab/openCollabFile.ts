@@ -49,9 +49,9 @@ function waitForKey<T>(map: Y.Map<T>, key: string, timeoutMs: number): { promise
     return { promise, cancel };
 }
 
-// A release replaces the server without a pause, so for a minute there are two. What a page asks for goes to the new one,
-// but its connection stays with the previous one until that stops. The new server then says that we aren't connected.
-// Connecting again reaches it, and what was typed comes along: it is in our copy of the document.
+// A release replaces the server without a pause, so for up to a minute there are two. What a page asks for goes to the
+// new one, but its connection stays with the previous one until that stops. The new server then says that we aren't
+// connected. Connecting again reaches it, and what was typed comes along: it is in our copy of the document.
 function reconnect(provider: WebsocketProvider) {
     provider.disconnect();
     provider.connect();

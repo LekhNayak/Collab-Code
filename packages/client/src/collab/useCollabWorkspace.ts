@@ -10,6 +10,7 @@ import * as Y from 'yjs';
 import { WebsocketProvider } from 'y-websocket';
 import { followMoves } from './openCollabFile';
 import { stopPresenceEcho } from './presenceEcho';
+import { watchTree } from './treeNews';
 import { WS_BASE } from '../config';
 import { cyrb53, type SavedMeta } from './hash';
 
@@ -149,10 +150,7 @@ export function useOnlineCount(ws: CollabWorkspace | null): number {
     return count;
 }
 
-// Calls `onChange` whenever anyone (including this client) adds, removes, moves or uploads files, as announced by the
-// server through `meta.treeRev`. The first value that arrives on connect is a change too: it covers anything that
-// happened between loading the tree over HTTP and the live connection coming up. So is moving to a new server
-// (openCollabFile.ts), which could not tell us about changes until now.
+// Calls `onChange` whenever anyone (including this client) may have added, removed, moved or uploaded files (treeNews.ts).
 // `announcedAt` is when the first announcement of the burst arrived: a tree fetched after that includes the change.
 export function useTreeChanges(ws: CollabWorkspace | null, onChange: (announcedAt: number) => void): void {
     const latest = useRef(onChange);
@@ -162,10 +160,9 @@ export function useTreeChanges(ws: CollabWorkspace | null, onChange: (announcedA
 
     useEffect(() => {
         if (!ws) return;
-        const meta = ws.doc.getMap<number>('meta');
         let timer: ReturnType<typeof setTimeout> | null = null;
         let firstAt = 0;
-        const observer = () => {
+        const stop = watchTree(ws, () => {
             // Bursts (an upload, a pull) arrive as several bumps; refetch once
             if (!timer) firstAt = Date.now();
             if (timer) clearTimeout(timer);
@@ -173,10 +170,9 @@ export function useTreeChanges(ws: CollabWorkspace | null, onChange: (announcedA
                 timer = null;
                 latest.current(firstAt);
             }, 200);
-        };
-        meta.observe(observer);
+        });
         return () => {
-            meta.unobserve(observer);
+            stop();
             if (timer) clearTimeout(timer);
         };
     }, [ws]);

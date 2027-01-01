@@ -1,4 +1,4 @@
-// A release: for a minute, two servers run side by side. Requests and new connections go to the new one, while the
+// A release: for up to a minute, two servers run side by side. Requests and new connections go to the new one, while the
 // connections people already have stay with the previous one until it stops. Here both run in this process, each with its
 // own memory and disk, behind one address, and the page's own code talks to them.
 import crypto from 'crypto';
@@ -45,6 +45,7 @@ let address: string;
 let me: string; // the token of whoever uses the page's code
 let api: typeof import('../../client/src/api');
 let collab: typeof import('../../client/src/collab/openCollabFile');
+let tree: typeof import('../../client/src/collab/treeNews');
 
 beforeAll(async () => {
     previous = await startServer(0);
@@ -56,6 +57,7 @@ beforeAll(async () => {
     vi.stubGlobal('localStorage', { getItem: () => me });
     api = await import('../../client/src/api');
     collab = await import('../../client/src/collab/openCollabFile');
+    tree = await import('../../client/src/collab/treeNews');
 });
 
 const open: Array<{ provider: WebsocketProvider }> = [];
@@ -126,7 +128,7 @@ describe('while a new server takes over', () => {
         const hers = await waitFor(() => alice.files.get('/main.py'));
         const his = await waitFor(() => bob.files.get('/main.py'));
         let news = 0;
-        bob.doc.getMap('meta').observe(() => { news++; });
+        tree.watchTree(bob, () => { news++; });
 
         answering = next;
         await api.createFile(room, '/new.py', false, 'new\n', true);
@@ -182,6 +184,23 @@ describe('while a new server takes over', () => {
         answering = next;
         await collab.openCollabFile(bob, room, '/main.py');
         expect(bob.files.get('/main.py')!.toString()).toBe('start\n');
+    });
+
+    it('loads the list of files again on reaching the new server, which could not announce earlier changes', async () => {
+        const room = roomId();
+        const bob = await page(room);
+        await api.createFile(room, '/main.py', false, 'start\n', true);
+        await waitFor(() => bob.files.has('/main.py'));
+        await sleep(100);
+        let news = 0;
+        tree.watchTree(bob, () => { news++; });
+
+        answering = next;
+        await api.createFile(room, '/folder', true); // by someone else, say
+        await sleep(300);
+        expect(news).toBe(0);
+        previous.docs.forEach(doc => doc.conns.forEach((_, conn) => conn.terminate())); // the previous server is gone
+        await waitFor(() => news > 0, 5000);
     });
 
     it('stays where it is when there is another reason not to open a file', async () => {

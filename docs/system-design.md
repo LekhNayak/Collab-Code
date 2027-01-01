@@ -1110,7 +1110,7 @@ That trust was earned. For the next release it said 0.42 seconds, and the live s
 
 **What we saw.** We were measuring the live site at the very moment a release went out. The test page created a file. Instead of the editor it got "Not connected to this workspace yet". It had been connected the whole time.
 
-**What was going on.** A page has two lines to our server. For one minute in every release, they end at two different computers:
+**What was going on.** A page has two lines to our server. For a moment in every release, they end at two different computers:
 
 ```
                   requests               ┌──────────────┐
@@ -1121,7 +1121,7 @@ That trust was earned. For the next release it said 0.42 seconds, and the live s
                                          └──────────────┘  and has never heard of new.py
 ```
 
-Requests go to the new server from the first second. An open WebSocket can't be handed over, so it stays where it is until Render stops the old server, 60 seconds later. The new server told the truth: "you aren't connected *to me*".
+Requests go to the new server from the first second. An open WebSocket can't be handed over, so it stays where it is until Render stops the old server. (Its documentation says 60 seconds later. In the release we timed, it was 10.) The new server told the truth: "you aren't connected *to me*".
 
 **The first idea** was two lines long: when the server says that, hang up and connect again. The new connection reaches the new server, and unsaved typing comes along, because it's in the browser's copy of the document ([5.5](#55-what-do-you-have-in-a-few-bytes)).
 
@@ -1151,13 +1151,17 @@ if (keysChanged.has('moved') && !local && provider.synced) reconnect(provider);
 
 Each condition has a reason:
 
-- `'moved'`: the same small map carries other announcements too, such as "the list of files has changed". (Every page loads that list again when the map changes. So the others also see the new file.)
+- `'moved'`: the same small map carries other announcements too, such as "the list of files has changed". (Every page loads that list again when the map changes.)
 - `!local`: whoever leaves the mark must not react to it. Their page would hang up *before* the mark is on its way, and nobody else would hear of it.
 - `provider.synced`: the mark stays in the document. Whoever joins later gets it along with everything else, and for them it's history, not news.
 
-There was a second trap. If Ravi reloads his page in that minute, he's on the new server already. Then the room *is* open there, and the new server would answer Asha: "done, it's open". It is, but the text goes to Ravi, and Asha waits for something that never comes. So in its first three minutes, the server also checks that **the person who asks** is connected to it.
+There was a second trap. If Ravi reloads his page in that moment, he's on the new server already. Then the room *is* open there, and the new server would answer Asha: "done, it's open". It is, but the text goes to Ravi, and Asha waits for something that never comes. So in its first three minutes, the server also checks that **the person who asks** is connected to it.
 
-**What's left.** The same split can happen without a new file. Someone's Wi-Fi drops in that minute, or they reload, and they come back on the new server while the others are still typing on the old one. If that goes on for more than 20 seconds in the same file, one side's typing is lost, just like above. We tried both, and it isn't fixed yet ([17](#17-what-is-still-slow-and-what-comes-next)).
+**Then we watched it live.** We released the fix with two tabs open in a test room. In the first one, a file created 0.2 seconds after the new server took over opened by itself, in 1.9 seconds. But the second tab didn't show it in its list of files. On our laptop it always had.
+
+We don't know for certain why. Two explanations fit, and we could rebuild both: the old server had already stopped passing things on, or the second tab's requests still went there for a few seconds. Either way, the page had been told once, at a bad moment, and nobody told it again. So now a page doesn't count on being told: whenever it *re*connects, it loads its list of files again ([`treeNews.ts`](../packages/client/src/collab/treeNews.ts)). In both rebuilt cases the file then shows up when the tab reaches the new server. Before, in one of them, it never did.
+
+**What's left.** The same split can happen without a new file. Someone's Wi-Fi drops in that moment, or they reload, and they come back on the new server while the others are still typing on the old one. If that goes on for more than 20 seconds in the same file, one side's typing is lost, just like above. It takes an old server that lives longer than those 20 seconds: the documented 60 would be enough, the 10 we measured are not. It isn't fixed yet ([17](#17-what-is-still-slow-and-what-comes-next)).
 
 **What we learned.** "Are you connected?" is the wrong question. It has to be: connected *to whom*? And in an app made for several people, a fix that works for one proves very little.
 
@@ -2024,7 +2028,7 @@ If the first visit ever has to be fast, the honest solution is Render's paid pla
 | The server restarts | A short pause | It saves everything before it stops. Your browser reconnects ([7.1](#71-half-the-typing-was-gone)) | No |
 | The server crashes without warning | A short pause | Your browser still has your typing and hands it over when it reconnects | Only if everyone also closes the page before then: the last seconds |
 | The server fell asleep | The first page waits, up to a minute | It wakes up. Files come back from Postgres | No |
-| A new release | Usually nothing | Two servers for a minute ([7.4](#74-the-release-that-undid-the-last-minute)) | Only if someone reloads or reconnects in that minute while others keep typing in the same file ([7.11](#711-one-room-two-servers)) |
+| A new release | Usually nothing | Two servers for a minute ([7.4](#74-the-release-that-undid-the-last-minute)) | Only if someone reloads or reconnects just then, others keep typing in the same file, and the old server lives longer than 20 seconds ([7.11](#711-one-room-two-servers)) |
 | You create a file at the moment of a release | It opens a little later than usual | Your page finds out that it's still connected to the old server, and the whole room moves to the new one ([7.11](#711-one-room-two-servers)) | No |
 | You return with an old copy | Your text joins the current one, or the current one stays | [7.2](#72-the-laptop-that-slept) | In one rare case: several people return with typing in the same old copy |
 | You're removed from a room while typing | A page that says so | Your connection is closed with a code your browser understands | Your last letters aren't accepted |
@@ -2055,7 +2059,7 @@ If the first visit ever has to be fast, the honest solution is Render's paid pla
 
 **6. Git history on the free plan.** Files survive a restart, commits don't. A permanent disk would fix it.
 
-**7. The minute with two servers.** Someone who reloads or reconnects right after a release can be on another server than the rest of the room, and typing can get lost ([7.11](#711-one-room-two-servers)). The old server should send its people over as soon as it notices that somebody else is saving the same file.
+**7. The minute with two servers.** Someone who reloads or reconnects right after a release can be on another server than the rest of the room. If the old server lives longer than 20 seconds, typing can get lost ([7.11](#711-one-room-two-servers)). The old server should send its people over as soon as it notices that somebody else is saving the same file.
 
 ---
 
