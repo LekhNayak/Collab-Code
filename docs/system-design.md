@@ -1121,7 +1121,7 @@ That trust was earned. For the next release it said 0.42 seconds, and the live s
                                          └──────────────┘  and has never heard of new.py
 ```
 
-Requests go to the new server from the first second. An open WebSocket can't be handed over, so it stays where it is until Render stops the old server. (Its documentation says 60 seconds later. In the release we timed, it was 10.) The new server told the truth: "you aren't connected *to me*".
+Requests go to the new server from the first second. An open WebSocket can't be handed over, so it stays where it is until Render stops the old server. (Its documentation says 60 seconds later. In the two releases we timed, it was 10.) The new server told the truth: "you aren't connected *to me*".
 
 **The first idea** was two lines long: when the server says that, hang up and connect again. The new connection reaches the new server, and unsaved typing comes along, because it's in the browser's copy of the document ([5.5](#55-what-do-you-have-in-a-few-bytes)).
 
@@ -1159,7 +1159,11 @@ There was a second trap. If Ravi reloads his page in that moment, he's on the ne
 
 **Then we watched it live.** We released the fix with two tabs open in a test room. In the first one, a file created 0.2 seconds after the new server took over opened by itself, in 1.9 seconds. But the second tab didn't show it in its list of files. On our laptop it always had.
 
-We don't know for certain why. Two explanations fit, and we could rebuild both: the old server had already stopped passing things on, or the second tab's requests still went there for a few seconds. Either way, the page had been told once, at a bad moment, and nobody told it again. So now a page doesn't count on being told: whenever it *re*connects, it loads its list of files again ([`treeNews.ts`](../packages/client/src/collab/treeNews.ts)). In both rebuilt cases the file then shows up when the tab reaches the new server. Before, in one of them, it never did.
+A page was told about a new file once, and if that was a bad moment, nobody told it again. So now a page doesn't count on being told: whenever it *re*connects, it loads its list of files again ([`treeNews.ts`](../packages/client/src/collab/treeNews.ts)).
+
+When we released that, we also wrote down every message of both tabs, and saw the bad moment. Once the new server had taken over, the second tab's line to the old one was still open, but silent: nothing of what the first tab typed or created came through. After 10 seconds the line closed. The tab reconnected, asked for the list, and there was the file, 11 seconds after it was created.
+
+The first tab's line didn't last that long. It broke by itself 0.2 seconds after we typed something, and the page reconnected as it does after any lost connection. So nobody had to move the room this time. The mark is for a line that stays open. That's how this whole story began, but since then we've only seen it on our laptop.
 
 **What's left.** The same split can happen without a new file. Someone's Wi-Fi drops in that moment, or they reload, and they come back on the new server while the others are still typing on the old one. If that goes on for more than 20 seconds in the same file, one side's typing is lost, just like above. It takes an old server that lives longer than those 20 seconds: the documented 60 would be enough, the 10 we measured are not. It isn't fixed yet ([17](#17-what-is-still-slow-and-what-comes-next)).
 
