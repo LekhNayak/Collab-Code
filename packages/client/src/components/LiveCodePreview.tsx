@@ -7,7 +7,7 @@ import { MonacoBinding } from '../collab/monacoBinding';
 import { stopOnRefusal } from '../collab/useCollabWorkspace';
 import { stopPresenceEcho } from '../collab/presenceEcho';
 import { getLanguageFromFilename } from '../editorLanguages';
-import { editorAriaLabel, monacoThemeFor } from '../monacoSetup';
+import { monacoThemeFor } from '../monacoSetup';
 import { useTheme } from '../contexts/theme';
 import { WS_BASE } from '../config';
 
@@ -103,7 +103,7 @@ export default function LiveCodePreview({ roomName, params, followUserId, onConn
                 scrollBeyondLastLine: false,
                 padding: { top: 10 },
                 readOnly: true,
-                ariaLabel: editorAriaLabel('Live read-only view of the code'),
+                ariaLabel: 'Live read-only view of the code',
             }}
         />
     );

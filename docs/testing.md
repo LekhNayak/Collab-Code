@@ -52,6 +52,7 @@ Click through this list after a change that touches the client, or before a rele
 **Collab room**
 - [ ] Create a room, choosing the role newcomers get. The file tree and panels appear before the editor finishes loading.
 - [ ] Open, edit, rename and delete files. The tree updates once per change, and the unsaved dot appears while typing and clears after the autosave or Ctrl+S.
+- [ ] Shortcuts: Ctrl+S says "Saved", also with Caps Lock on. Ctrl+` opens the terminal with the cursor in it, and closes it with the cursor back in the editor; its output is still there the next time. Ctrl+M changes what the Tab key does, and the note in the editor's corner says so.
 - [ ] A second person asks to join; approve them; both see each other's named cursors moving.
 - [ ] Change their role to read-only and back: their edits stop and then work again without a reload.
 - [ ] Remove them: their editor stops reconnecting and they see that they were removed.

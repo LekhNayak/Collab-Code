@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from 'react';
 import Editor, { type OnMount } from '@monaco-editor/react';
 import type * as Monaco from 'monaco-editor';
 import type * as Y from 'yjs';
@@ -24,6 +24,7 @@ interface CodeEditorProps {
     onAlert?: (message: string) => void;
     // Move the cursor here once this file is shown (a search result); `key` makes repeated requests distinct
     reveal?: { path: string; line: number; column: number; key: number } | null;
+    ref?: Ref<{ focus: () => void }>;
 }
 
 interface OpenModel {
@@ -48,6 +49,7 @@ function CodeEditor({
     onCursorChange,
     onAlert,
     reveal,
+    ref,
 }: CodeEditorProps) {
     const { theme: appTheme } = useTheme();
     const editorRef = useRef<Monaco.editor.IStandaloneCodeEditor | null>(null);
@@ -59,6 +61,7 @@ function CodeEditor({
     const models = useRef(new Map<string, OpenModel>());
     const viewStates = useRef(new Map<string, Monaco.editor.ICodeEditorViewState | null>());
     const shownPath = useRef('');
+    useImperativeHandle(ref, () => ({ focus: () => editorRef.current?.focus() }), []);
     const cursorCallback = useRef(onCursorChange);
     useEffect(() => {
         cursorCallback.current = onCursorChange;
@@ -268,6 +271,7 @@ function CodeEditor({
     };
 
     const fileName = path ? path.split('/').pop() : '';
+    const label = `${readOnly ? 'Read-only code' : 'Code'} editor${fileName ? `, ${fileName}` : ''}`;
     // The wrapper calls editor.updateOptions() whenever this object changes, so only rebuild it when
     // something in it does (not on every render)
     const options = useMemo<Monaco.editor.IStandaloneEditorConstructionOptions>(() => ({
@@ -288,8 +292,8 @@ function CodeEditor({
         // Never let Monaco rewrite a file's line terminators on open (that would mark it unsaved)
         unusualLineTerminators: 'off',
         readOnly,
-        ariaLabel: editorAriaLabel(`${readOnly ? 'Read-only code' : 'Code'} editor${fileName ? `, ${fileName}` : ''}`),
-    }), [readOnly, fileName]);
+        ariaLabel: readOnly ? label : editorAriaLabel(label),
+    }), [readOnly, label]);
 
     return (
         <div className="editor-host">
@@ -306,7 +310,8 @@ function CodeEditor({
                 <CodePreview ytext={ytext} early={preview} />
             </div>
         )}
-        <EditorKeyboardHint editor={mounted?.editor ?? null} />
+        {/* In a read-only editor, Tab moves on anyway */}
+        {!readOnly && <EditorKeyboardHint editor={mounted?.editor ?? null} />}
         </div>
     );
 }

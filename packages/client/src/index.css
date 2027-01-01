@@ -617,7 +617,7 @@ html.theme-switching *::after {
 
 .editor-kbd-hint {
   position: absolute;
-  right: 18px;
+  right: 50px; /* left of the button that opens the terminal */
   bottom: 10px;
   z-index: 5;
   padding: 3px 8px;

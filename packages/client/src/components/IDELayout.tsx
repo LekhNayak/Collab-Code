@@ -174,7 +174,10 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
     const [sidebarVisible, setSidebarVisible] = useState(true);
     const [tabs, setTabs] = useState<TabInfo[]>([]);
     const [activeTab, setActiveTab] = useState<string>('');
-    const [panelOpen, setPanelOpen] = useState(false);
+    // 'hidden' keeps the terminals, with their output and a program that runs in them
+    const [panel, setPanel] = useState<'closed' | 'hidden' | 'open'>('closed');
+    const panelRef = useRef<HTMLDivElement>(null);
+    const editorRef = useRef<{ focus: () => void }>(null);
     const [panelHeight, setPanelHeight] = useState(200);
     // Cursor position lives outside React state: only the status bar subscribes to it
     const cursorStore = useMemo(createCursorStore, []);
@@ -398,7 +401,7 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
         setTerminals(prev => {
             const next = prev.filter(t => t.id !== id);
             if (next.length === 0) {
-                setPanelOpen(false);
+                setPanel('closed');
                 return prev;
             }
             if (activeTerminal === id) {
@@ -792,26 +795,38 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
         });
     }, [activeTab]);
 
+    // The terminal takes the focus when it opens, and gives it back to the editor when it closes
+    const togglePanel = useCallback(() => {
+        if (panel === 'open' && panelRef.current?.contains(document.activeElement)) editorRef.current?.focus();
+        setPanel(panel === 'open' ? 'hidden' : 'open');
+    }, [panel]);
+
     // Ctrl+S: the server autosaves within a second or two anyway; this saves pending edits right away.
-    // The tab dot clears once the server has stored them.
+    const saveNow = useCallback(async () => {
+        if (!collab) return; // not in a room (yet): nothing to save
+        try {
+            // Without the live connection, the server doesn't have the latest typing
+            const saved = collab.provider.synced && (await flushWorkspace(workspaceId)).saved;
+            if (saved) toast.show({ title: 'Saved', tone: 'success', durationMs: 1500 });
+            else toast.error('Not saved yet', 'Retrying automatically.');
+        } catch {
+            toast.error('Not saved yet', 'Retrying automatically.');
+        }
+    }, [collab, workspaceId, toast]);
+
     useEffect(() => {
-        const handleKeyDown = async (e: KeyboardEvent) => {
-            if ((e.ctrlKey || e.metaKey) && e.key === 's') {
-                e.preventDefault();
-                try {
-                    const { saved } = await flushWorkspace(workspaceId);
-                    if (!saved) {
-                        setError('Some changes could not be saved yet. Retrying automatically.');
-                        setTimeout(() => setError(''), 4000);
-                    }
-                } catch (err: any) {
-                    console.error('Failed to save:', err);
-                }
-            }
+        const handleKeyDown = (e: KeyboardEvent) => {
+            const save = (e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 's'; // 'S' with Caps Lock on
+            const terminal = e.ctrlKey && !e.shiftKey && !e.altKey && e.code === 'Backquote';
+            if (!save && !terminal) return;
+            e.preventDefault();
+            if (e.repeat) return; // held down
+            if (save) void saveNow();
+            else togglePanel();
         };
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [workspaceId]);
+    }, [saveNow, togglePanel]);
 
     const toggleSidebar = (panel: SidebarPanel) => {
         if (activePanel === panel && sidebarVisible) {
@@ -1287,6 +1302,7 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
                         {activeTab ? (
                             <>
                                 <LazyEditor
+                                    ref={editorRef}
                                     path={activeTab}
                                     language={activeLanguage}
                                     ytext={activeYText}
@@ -1328,8 +1344,8 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
                     </div>
 
                     {/* Bottom Panel */}
-                    {panelOpen && (
-                        <div className="bottom-panel" style={{ height: panelHeight }}>
+                    {panel !== 'closed' && (
+                        <div ref={panelRef} className="bottom-panel" style={{ height: panelHeight, display: panel === 'open' ? undefined : 'none' }}>
                             {/* Resize: drag it, or focus it and use the arrow keys (Home/End for the extremes) */}
                             <div
                                 className="panel-resize-handle"
@@ -1397,8 +1413,8 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
                                 <button
                                     type="button"
                                     className="panel-toggle"
-                                    onClick={() => setPanelOpen(false)}
-                                    title="Close panel"
+                                    onClick={togglePanel}
+                                    title="Close panel (Ctrl+`)"
                                     aria-label="Close panel"
                                 >
                                     <PanelBottomClose size={16} aria-hidden />
@@ -1412,6 +1428,7 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
                                     >
                                         <Terminal
                                             id={t.id}
+                                            visible={panel === 'open' && t.id === activeTerminal}
                                             examId={isExamMode ? resolvedExamId || undefined : undefined}
                                             workspaceId={workspaceId}
                                             activeFile={activeTab}
@@ -1429,7 +1446,7 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
                         </div>
                     )}
 
-                    {!panelOpen && (
+                    {panel !== 'open' && (
                         <div
                             style={{
                                 position: 'absolute',
@@ -1441,8 +1458,8 @@ export default function IDELayout({ isExamMode: manualExamMode }: { isExamMode?:
                             <button
                                 type="button"
                                 className="panel-toggle"
-                                onClick={() => setPanelOpen(true)}
-                                title="Open terminal"
+                                onClick={togglePanel}
+                                title="Open terminal (Ctrl+`)"
                                 aria-label="Open terminal"
                                 style={{ background: 'var(--bg-tertiary)', padding: '4px 8px', borderRadius: 6, border: '1px solid var(--border-color)' }}
                             >

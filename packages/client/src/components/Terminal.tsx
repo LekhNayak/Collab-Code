@@ -5,6 +5,7 @@ import { RunSocketUnavailable, runOnServer, type ServerRun } from '../run/server
 
 interface TerminalProps {
     id: string;
+    visible: boolean; // a hidden terminal keeps its output, and a program in it keeps running
     examId?: string;
     // The workspace the active file belongs to: lets a run include the files next to it (imports, data files)
     workspaceId?: string;
@@ -59,6 +60,7 @@ const CMD_LANG_MAP: Record<string, string> = {
 
 export default function Terminal({
     id,
+    visible,
     examId,
     workspaceId,
     activeFile,
@@ -88,7 +90,11 @@ export default function Terminal({
     // Auto-scroll to bottom when new lines appear
     useEffect(() => {
         bottomRef.current?.scrollIntoView({ behavior: 'auto' });
-    }, [lines]);
+    }, [lines, visible]);
+
+    useEffect(() => {
+        if (visible) inputRef.current?.focus();
+    }, [visible]);
 
     const appendLine = useCallback((type: TerminalLine['type'], content: string) => {
         setLines(prev => [...prev, { type, content }]);
@@ -506,11 +512,12 @@ export default function Terminal({
     };
 
     const handleKeyDown = (e: React.KeyboardEvent) => {
-        if (activeRun.current && e.ctrlKey && (e.key === 'c' || e.key === 'd')) {
+        const key = e.key.toLowerCase(); // a capital letter with Caps Lock on
+        if (activeRun.current && e.ctrlKey && !e.shiftKey && (key === 'c' || key === 'd')) {
             // Ctrl+C copies when text is selected, as usual
-            if (e.key === 'c' && window.getSelection()?.toString()) return;
+            if (key === 'c' && window.getSelection()?.toString()) return;
             e.preventDefault();
-            if (e.key === 'c') {
+            if (key === 'c') {
                 appendLine('system', '^C');
                 activeRun.current.kill();
             } else if (acceptsInput) {
@@ -572,7 +579,6 @@ export default function Terminal({
                     onChange={(e) => setInput(e.target.value)}
                     onKeyDown={handleKeyDown}
                     disabled={isRunning && !acceptsInput}
-                    autoFocus
                     spellCheck={false}
                     autoComplete="off"
                     placeholder={acceptsInput ? 'Input for the program (Enter sends a line)' : isRunning ? 'Running...' : 'Type a command...'}
